@@ -1,7 +1,7 @@
+import json
 from time import perf_counter
 
 from src.evaluation.scoring import ENVELOPE_SCHEMA
-from src.repro import canonical
 
 ENGINE_KEYS = (
     "dtype",
@@ -74,18 +74,31 @@ def check_xgrammar(tokenizer, vocab_size):
     import xgrammar
 
     info = xgrammar.TokenizerInfo.from_huggingface(tokenizer, vocab_size=vocab_size)
-    grammar = xgrammar.GrammarCompiler(info).compile_json_schema(canonical(ENVELOPE_SCHEMA))
-    examples = (
-        ('{"calls":[]}', True),
-        ('{"calls":[{"name":"example","arguments":{"nested":[{"enabled":true},2]}}]}', True),
-        ('{"calls":[],"extra":0}', False),
-        ('{"calls":[{"name":"example","arguments":{},"extra":0}]}', False),
+    grammar = xgrammar.GrammarCompiler(info).compile_json_schema(
+        json.dumps(ENVELOPE_SCHEMA, sort_keys=False)
     )
-    for text, expected in examples:
+    examples = (
+        ("empty calls", '{"calls":[]}', True),
+        (
+            "nested arguments",
+            '{"calls":[{"name":"example","arguments":{"nested":[{"enabled":true},2]}}]}',
+            True,
+        ),
+        ("extra envelope field", '{"calls":[],"extra":0}', False),
+        (
+            "extra call field",
+            '{"calls":[{"name":"example","arguments":{},"extra":0}]}',
+            False,
+        ),
+    )
+    for case, text, expected in examples:
         matcher = xgrammar.GrammarMatcher(grammar, terminate_without_stop_token=True)
         accepted = matcher.accept_string(text) and matcher.is_terminated()
         if accepted != expected:
-            raise RuntimeError("Compiled XGrammar envelope failed its nested/open arguments check")
+            raise RuntimeError(
+                f"XGrammar compatibility case '{case}' failed "
+                f"(expected accepted={expected}, actual accepted={accepted})"
+            )
 
 
 def generate_batch(engine, prompts, params):
