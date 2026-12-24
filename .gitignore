@@ -44,6 +44,9 @@ __pycache__/
 build/
 dist/
 /artifacts/
+phase1_report.md
+phase1_evidence.zip
+phase1_train_validation_private.zip
 /data/
 /datasets/
 /models/

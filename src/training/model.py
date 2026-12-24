@@ -44,13 +44,14 @@ def single_gpu(config, run_dir, minimum=(7, 5)):
     return torch
 
 
-def tokenizer_for(config):
+def tokenizer_for(config, **options):
     from transformers import AutoTokenizer
 
     return AutoTokenizer.from_pretrained(
         config["data"]["model"],
         revision=config["revisions"]["tokenizer_revision"],
         trust_remote_code=False,
+        **options,
     )
 
 

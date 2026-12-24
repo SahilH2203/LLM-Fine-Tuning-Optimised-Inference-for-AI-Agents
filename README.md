@@ -5,3 +5,5 @@ This repository provides reproducible experiments for predicting single-turn too
 The training pilots use synthetic fixtures with identical inputs across both adapter methods. Salesforce xLAM is the designated dataset source, and the access check records its revision alongside the model and tokenizer revisions. Local tests cover configuration, run manifests, and completion-only masking with the native Qwen chat template. GPU training and serving validation are pending.
 
 Use Python 3.11 and follow the [experiment runbook](docs/experiment_runbook.md) for local checks, Kaggle training, and Linux serving.
+
+Use the [dataset runbook](docs/dataset_runbook.md) to prepare, validate and split the pinned Salesforce xLAM dataset on CPU.

@@ -1,0 +1,24 @@
+model: Qwen/Qwen2.5-1.5B-Instruct
+dataset: Salesforce/xlam-function-calling-60k
+model_revision: 989aa7980e4cf806f80c7fef2b1adb7bc71aa306
+tokenizer_revision: 989aa7980e4cf806f80c7fef2b1adb7bc71aa306
+dataset_revision: 26d14ebfe18b1f7b524bd39b404b50af5dc97866
+source_file: xlam_function_calling_60k.json
+source_sha256: 4ef5c6f0dc552f2231f93f5853a9ef431e9e806d7aa514d0f6b615606ce576c6
+seed: 42
+prompt_version: v1
+limits:
+  input: 1536
+  output: 512
+  context: 2048
+  tools: 16
+split_weights:
+  train: 8
+  validation: 1
+  test: 1
+selection_caps:
+  train: 10000
+  validation: 1000
+paths:
+  artifacts: artifacts/phase1
+  hub_cache: artifacts/huggingface-cache

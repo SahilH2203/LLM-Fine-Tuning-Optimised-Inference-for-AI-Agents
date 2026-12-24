@@ -8,6 +8,12 @@ SYSTEM_V1 = (
 )
 
 
+class TokenBudgetError(ValueError):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
 def messages(case):
     return [
         {"role": "system", "content": SYSTEM_V1},
@@ -23,10 +29,14 @@ def prompt_ids(tokenizer, case):
 
 
 def supervised_example(tokenizer, case, limits, sequence_length):
-    prefix = prompt_ids(tokenizer, case)
+    prompt = messages(case)
+    prefix = tokenizer.apply_chat_template(prompt, tokenize=True, add_generation_prompt=True)
+    if len(prefix) > limits["input"]:
+        raise TokenBudgetError("prompt_too_long", "Prompt exceeds its token budget")
+    target = canonical(case["target"])
     conversation = [
-        *messages(case),
-        {"role": "assistant", "content": canonical(case["target"])},
+        *prompt,
+        {"role": "assistant", "content": target},
     ]
     ids = tokenizer.apply_chat_template(conversation, tokenize=True, add_generation_prompt=False)
     if ids[: len(prefix)] != prefix:
@@ -38,12 +48,12 @@ def supervised_example(tokenizer, case, limits, sequence_length):
     # Qwen renders a newline after assistant EOS. Generation terminates at EOS.
     ids = ids[: eos + 1]
     completion = ids[len(prefix) :]
-    if len(completion) < 2 or tokenizer.decode(completion[:-1]) != canonical(case["target"]):
+    if len(completion) < 2 or tokenizer.decode(completion[:-1]) != target:
         raise ValueError("Tokenized assistant content differs from the canonical target")
-    if len(prefix) > limits["input"] or len(completion) > limits["output"]:
-        raise ValueError("Prompt or completion exceeds its token budget")
+    if len(completion) > limits["output"]:
+        raise TokenBudgetError("completion_too_long", "Completion exceeds its token budget")
     if len(ids) > sequence_length:
-        raise ValueError("Rendered example exceeds the training context")
+        raise TokenBudgetError("context_too_long", "Rendered example exceeds the training context")
     return {
         "input_ids": ids,
         "labels": [IGNORE] * len(prefix) + completion,
