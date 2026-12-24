@@ -1,0 +1,7 @@
+# LLM tool-call fine-tuning and inference
+
+This repository provides reproducible experiments for predicting single-turn tool calls as JSON with Qwen2.5-1.5B-Instruct. It includes single-GPU LoRA and QLoRA pilots, checkpoint resume checks, and vLLM checks for ordinary generation, JSON-constrained generation, and 4-bit serving.
+
+The training pilots use synthetic fixtures with identical inputs across both adapter methods. Salesforce xLAM is the designated dataset source, and the access check records its revision alongside the model and tokenizer revisions. Local tests cover configuration, run manifests, and completion-only masking with the native Qwen chat template. GPU training and serving validation are pending.
+
+Use Python 3.11 and follow the [experiment runbook](docs/experiment_runbook.md) for local checks, Kaggle training, and Linux serving.

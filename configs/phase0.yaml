@@ -1,0 +1,11 @@
+seed: 42
+prompt_version: v1
+paths:
+  artifacts: artifacts/phase0
+data_config: configs/data/phase0.yaml
+training_config: configs/training/phase0.yaml
+serving_config: configs/serving/phase0.yaml
+limits:
+  context: 2048
+  input: 1536
+  output: 512

@@ -1,0 +1,5 @@
+model: Qwen/Qwen2.5-1.5B-Instruct
+dataset: Salesforce/xlam-function-calling-60k
+model_revision: null
+tokenizer_revision: null
+dataset_revision: null

@@ -1,0 +1,5 @@
+**
+!docker/
+!docker/phase0.Dockerfile
+!requirements/
+!requirements/serving.txt

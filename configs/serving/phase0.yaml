@@ -1,0 +1,9 @@
+dtype: float16
+tensor_parallel_size: 1
+max_model_len: 2048
+gpu_memory_utilization: 0.80
+max_num_seqs: 4
+max_num_batched_tokens: 2048
+quantization: bitsandbytes
+backend_image: phase0-vllm:0.10.2-py311
+backend_image_digest: null
