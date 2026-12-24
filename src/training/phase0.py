@@ -11,7 +11,7 @@ from src.data.fixtures import evaluation_cases, fixture_digest
 from src.evaluation.phase0 import generate
 from src.prompting.chat import padded, verify_masks
 from src.repro import Pending, artifact_checksums, event, seed_everything, write_json
-from src.training.model import load_model, single_gpu, tokenizer_for
+from src.training.model import load_training_model, single_gpu, tokenizer_for
 
 CHECKPOINT = re.compile(r"checkpoint-(\d+)")
 REQUIRED_CHECKPOINT_FILES = {
@@ -117,6 +117,8 @@ def train_phase0(config, directory, stage, fixture_path, resume_path=None, stop_
                 num_items_in_batch=num_items_in_batch,
             )
             loss = result[0] if return_outputs else result
+            if model.training and (not loss.requires_grad or loss.grad_fn is None):
+                raise RuntimeError("Training loss is disconnected from the adapter graph")
             if not torch.isfinite(loss.detach()).item():
                 raise RuntimeError("A training microbatch produced nonfinite loss")
             return result
@@ -134,44 +136,6 @@ def train_phase0(config, directory, stage, fixture_path, resume_path=None, stop_
     def segment(checkpoint, boundary):
         seed_everything(config["seed"], torch)
         torch.cuda.reset_peak_memory_stats()
-        model = load_model(config, torch, method)
-        counts = {
-            "trainable": sum(p.numel() for p in model.parameters() if p.requires_grad),
-            "total_reported_by_peft": model.get_nb_trainable_parameters()[1],
-            "stored_parameter_elements": sum(p.numel() for p in model.parameters()),
-        }
-        adapter = [p for name, p in model.named_parameters() if "lora_" in name]
-        base = [p for name, p in model.named_parameters() if "lora_" not in name]
-        if not adapter or any(not p.requires_grad for p in adapter):
-            raise RuntimeError("Expected trainable LoRA parameters")
-        if any(p.requires_grad for p in base):
-            raise RuntimeError("Base parameters are not frozen")
-        before = []
-        if method == "qlora":
-            import bitsandbytes as bnb
-
-            quantized = [
-                module for module in model.modules() if isinstance(module, bnb.nn.Linear4bit)
-            ]
-            if not quantized or any(module.weight.quant_state is None for module in quantized):
-                raise RuntimeError("QLoRA weight quantization did not initialize")
-            if any(
-                module.weight.quant_state.quant_type != "nf4"
-                or not module.weight.quant_state.nested
-                or module.compute_dtype != torch.float16
-                for module in quantized
-            ):
-                raise RuntimeError(
-                    "QLoRA quantization differs from NF4 double quantization in FP16"
-                )
-            counts["quantized_linear_modules"] = len(quantized)
-        else:
-            if any(
-                parameter.is_floating_point() and parameter.dtype != torch.float16
-                for parameter in base
-            ):
-                raise RuntimeError("LoRA base floating-point weights must remain FP16")
-        event(directory, "parameters", **counts)
         timings, losses, learning_rates = [], [], []
 
         class Evidence(TrainerCallback):
@@ -312,14 +276,51 @@ def train_phase0(config, directory, stage, fixture_path, resume_path=None, stop_
             disable_tqdm=True,
             dataloader_num_workers=0,
         )
+        model, peft_config = load_training_model(config, torch, method)
         trainer = SequentialSFT(
             model=model,
             args=args,
             train_dataset=batch_dataset,
             processing_class=tokenizer,
             data_collator=partial(collate, pad_id=tokenizer.pad_token_id, torch=torch),
-            callbacks=[Evidence()],
+            peft_config=peft_config,
         )
+        model = trainer.model
+        adapter, base = [], []
+        for name, parameter in model.named_parameters():
+            (adapter if "lora_" in name else base).append(parameter)
+        if not adapter or any(not p.requires_grad for p in adapter):
+            raise RuntimeError("Expected trainable LoRA parameters after SFTTrainer preparation")
+        if any(p.requires_grad for p in base):
+            raise RuntimeError("Base parameters are not frozen after SFTTrainer preparation")
+        counts = {
+            "trainable": sum(p.numel() for p in adapter),
+            "total_reported_by_peft": model.get_nb_trainable_parameters()[1],
+            "stored_parameter_elements": sum(p.numel() for p in model.parameters()),
+        }
+        if method == "qlora":
+            import bitsandbytes as bnb
+
+            quantized = [
+                module for module in model.modules() if isinstance(module, bnb.nn.Linear4bit)
+            ]
+            if not quantized or any(module.weight.quant_state is None for module in quantized):
+                raise RuntimeError("QLoRA weight quantization did not initialize")
+            if any(
+                module.weight.quant_state.quant_type != "nf4"
+                or not module.weight.quant_state.nested
+                or module.compute_dtype != torch.float16
+                for module in quantized
+            ):
+                raise RuntimeError(
+                    "QLoRA quantization differs from NF4 double quantization in FP16"
+                )
+            counts["quantized_linear_modules"] = len(quantized)
+        elif any(p.is_floating_point() and p.dtype != torch.float16 for p in base):
+            raise RuntimeError("LoRA base floating-point weights must remain FP16")
+        event(directory, "parameters", **counts)
+        before = []
+        trainer.add_callback(Evidence())
         # Start with a modest scale for the two-step FP16 smoke test.
         scaler = trainer.accelerator.scaler
         if scaler is None:

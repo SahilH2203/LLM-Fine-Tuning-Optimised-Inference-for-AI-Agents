@@ -68,21 +68,25 @@ def load_model(config, torch, method=None):
             **config["training"]["quantization"],
             bnb_4bit_compute_dtype=torch.float16,
         )
-    model = AutoModelForCausalLM.from_pretrained(
+    return AutoModelForCausalLM.from_pretrained(
         config["data"]["model"],
         revision=config["revisions"]["model_revision"],
         **options,
     )
-    if method is None:
-        return model
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 
+
+def load_training_model(config, torch, method):
+    from peft import LoraConfig, get_peft_model
+
+    model = load_model(config, torch, method)
     settings = config["training"]
     targets = settings["adapter"]["target_modules"]
     found = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules()}
     if not set(targets) <= found:
         raise RuntimeError(f"Missing adapter modules: {sorted(set(targets) - found)}")
-    if method == "qlora":
-        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=False)
     model.config.use_cache = settings["use_cache"]
-    return get_peft_model(model, LoraConfig(**settings["adapter"], task_type="CAUSAL_LM"))
+    adapter_config = LoraConfig(**settings["adapter"], task_type="CAUSAL_LM")
+    if method == "qlora":
+        # TRL 0.22.2 freezes the quantized base before attaching the adapters.
+        return model, adapter_config
+    return get_peft_model(model, adapter_config), None
