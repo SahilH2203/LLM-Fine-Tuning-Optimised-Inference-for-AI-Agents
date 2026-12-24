@@ -1,10 +1,11 @@
-import json
 import os
 from time import perf_counter
 
 from src.data.fixtures import evaluation_cases
+from src.evaluation.scoring import ENVELOPE_SCHEMA, strict_json, valid_envelope
 from src.prompting.chat import prompt_ids
 from src.repro import Pending
+from src.serving.offline import check_xgrammar, engine_options, load_engine
 from src.training.model import single_gpu, tokenizer_for
 
 
@@ -12,36 +13,20 @@ def check_serving(config, directory, stage):
     os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
     single_gpu(config, directory)
     try:
-        from vllm import LLM, SamplingParams
+        from vllm import SamplingParams
         from vllm.sampling_params import GuidedDecodingParams
     except ImportError:
         raise Pending("The pinned vLLM serving environment is unavailable.") from None
-    serving = config["serving"]
-    options = {
-        key: serving[key]
-        for key in (
-            "dtype",
-            "tensor_parallel_size",
-            "max_model_len",
-            "gpu_memory_utilization",
-            "max_num_seqs",
-            "max_num_batched_tokens",
-        )
-    }
     quantized = stage == "vllm-bnb"
-    if quantized:
-        options.update(quantization=serving["quantization"], load_format="bitsandbytes")
+    options = engine_options(config, quantized=quantized, backend="xgrammar")
     started = perf_counter()
-    llm = LLM(
-        model=config["data"]["model"],
-        revision=config["revisions"]["model_revision"],
-        tokenizer_revision=config["revisions"]["tokenizer_revision"],
-        trust_remote_code=False,
-        seed=config["seed"],
-        generation_config="vllm",
-        **options,
-    )
-    result = {"engine_loaded": True, "load_seconds": perf_counter() - started, "options": options}
+    llm = load_engine(config, options)
+    result = {
+        "engine_loaded": True,
+        "load_seconds": perf_counter() - started,
+        "options": options,
+        "engine_class": type(llm.llm_engine).__module__,
+    }
     if quantized:
         engine_quantization = llm.llm_engine.model_config.quantization
         if engine_quantization != "bitsandbytes":
@@ -50,34 +35,18 @@ def check_serving(config, directory, stage):
     if stage == "vllm-load":
         return result
     case = evaluation_cases()[0]
-    tokens = prompt_ids(tokenizer_for(config), case)
+    tokenizer = tokenizer_for(config)
+    tokens = prompt_ids(tokenizer, case)
     if len(tokens) > config["limits"]["input"]:
         raise ValueError("Serving prompt exceeds input budget")
     sampling = {"temperature": 0.0, "max_tokens": config["limits"]["output"]}
     if stage == "vllm-json":
-        from jsonschema import validate
-
-        tool = case["tools"][0]
-        schema = {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["calls"],
-            "properties": {
-                "calls": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["name", "arguments"],
-                        "properties": {
-                            "name": {"type": "string", "enum": [tool["name"]]},
-                            "arguments": tool["parameters"],
-                        },
-                    },
-                }
-            },
-        }
-        sampling["guided_decoding"] = GuidedDecodingParams(json=schema)
+        check_xgrammar(tokenizer, llm.llm_engine.model_config.get_vocab_size())
+        sampling["guided_decoding"] = GuidedDecodingParams(
+            json=ENVELOPE_SCHEMA,
+            backend="xgrammar",
+            disable_fallback=True,
+        )
     started = perf_counter()
     output = llm.generate({"prompt_token_ids": tokens}, SamplingParams(**sampling), use_tqdm=False)[
         0
@@ -92,6 +61,10 @@ def check_serving(config, directory, stage):
         generation_seconds=perf_counter() - started,
     )
     if stage == "vllm-json":
-        validate(json.loads(output.text), schema)
+        if not valid_envelope(strict_json(output.text)) or output.finish_reason == "length":
+            raise RuntimeError("The constrained smoke did not return a complete tool-call envelope")
         result["json_schema_valid"] = True
+        result["nested_grammar_check"] = True
+        result["structured_backend"] = "xgrammar"
+        result["schema"] = ENVELOPE_SCHEMA
     return result

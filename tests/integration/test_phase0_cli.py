@@ -9,7 +9,16 @@ from src.repro import checksum
 def test_inventory_and_missing_revisions_cli(tmp_path):
     for stage, code, status in [("inventory", 0, "PASS"), ("model-smoke", 3, "PENDING")]:
         invocation = subprocess.run(
-            [sys.executable, "-m", "scripts.phase0", stage, "--output", str(tmp_path)],
+            [
+                sys.executable,
+                "-m",
+                "scripts.phase0",
+                stage,
+                "--gpu",
+                "0",
+                "--output",
+                str(tmp_path),
+            ],
             cwd=ROOT,
             capture_output=True,
             timeout=90,

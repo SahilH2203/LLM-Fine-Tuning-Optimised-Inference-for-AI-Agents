@@ -3,6 +3,7 @@
 AGENTS.md
 /reports/
 /docs/progress.md
+/docs/project_context.md
 /docs/decisions.md
 /docs/internal/
 /internal/
@@ -47,6 +48,10 @@ dist/
 phase1_report.md
 phase1_evidence.zip
 phase1_train_validation_private.zip
+phase2_validation_private.zip
+phase2_evidence.zip
+cpu_checks.json
+predictions.jsonl
 /data/
 /datasets/
 /models/
