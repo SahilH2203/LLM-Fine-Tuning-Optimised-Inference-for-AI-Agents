@@ -54,6 +54,10 @@ def weighted_loss(loss_sum, tokens):
     return loss_sum / tokens
 
 
+def remaining_training_seconds(total, step, steps, seconds):
+    return (total - step) * mean([r["seconds"] for r in steps[-19:]] + [seconds])
+
+
 def expected_lr(completed, total, ratio, initial):
     warmup = math.ceil(total * ratio)
     if completed < warmup:
@@ -338,8 +342,9 @@ def train(config, directory, prepared, method, execution, runtime, stop_after=No
                     "examples": batch_size,
                     "examples_per_second": batch_size / seconds,
                     "tokens_per_second": self.input_tokens / seconds,
-                    "remaining_training_seconds": (total - step)
-                    * mean(r["seconds"] for r in steps[-20:]),
+                    "remaining_training_seconds": remaining_training_seconds(
+                        total, step, steps, seconds
+                    ),
                     "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
                     "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
                     "device_used_bytes": torch.cuda.mem_get_info()[1]

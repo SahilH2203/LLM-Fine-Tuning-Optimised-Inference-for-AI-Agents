@@ -14,6 +14,7 @@ from src.training.phase3 import (
     checkpoint,
     expected_lr,
     next_position,
+    remaining_training_seconds,
     weighted_loss,
 )
 
@@ -120,6 +121,15 @@ def test_effective_batches_and_resume_cursor():
     assert batches[restored] == order[cursor : cursor + 16]
     assert next_position(625, {"effective_batch": 16}) == size
     assert len(batches) == 1250
+
+
+def test_remaining_training_seconds_on_first_step():
+    assert remaining_training_seconds(1250, 1, [], 4.0) == 4996.0
+
+
+def test_remaining_training_seconds_uses_latest_twenty_steps():
+    history = [{"seconds": seconds} for seconds in [600.0, 100.0, *([2.0] * 19)]]
+    assert remaining_training_seconds(32, 22, history, 22.0) == 30.0
 
 
 def test_token_weighted_loss_and_learning_rate():
