@@ -8,4 +8,6 @@ Use Python 3.11 and follow the [experiment runbook](docs/experiment_runbook.md) 
 
 Use the [dataset runbook](docs/dataset_runbook.md) to prepare, validate and split the pinned Salesforce xLAM dataset on CPU.
 
-Use the [baseline runbook](docs/baseline_runbook.md) to compare greedy and JSON-constrained decoding on the frozen validation split. The CPU verifier checks the native prompt for every selected validation example. GPU baseline measurements are pending.
+Use the [baseline runbook](docs/baseline_runbook.md) to compare greedy and JSON-constrained decoding on the frozen validation split. The CPU verifier checks the native prompt for every selected validation example.
+
+Use the [training runbook](docs/training_runbook.md) to prepare the frozen training inputs, run matched LoRA and QLoRA experiments on Kaggle, and recover training from checkpoints.

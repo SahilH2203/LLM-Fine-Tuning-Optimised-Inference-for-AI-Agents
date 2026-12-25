@@ -416,7 +416,12 @@ def cpu_checks(output):
     scratch.mkdir()
     junit = scratch / "results.xml"
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
-    for name in ("PHASE0_GPU_PROFILE", "PHASE2_GPU_ARCHIVE", "PYTEST_ADDOPTS"):
+    for name in (
+        "PHASE0_GPU_PROFILE",
+        "PHASE2_GPU_ARCHIVE",
+        "PHASE3_GPU_PREPARED",
+        "PYTEST_ADDOPTS",
+    ):
         env.pop(name, None)
     commands = {
         "pytest": ["pytest", "-q", "--junitxml", str(junit), "--basetemp", str(scratch / "tmp")],

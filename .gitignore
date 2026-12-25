@@ -50,6 +50,8 @@ phase1_evidence.zip
 phase1_train_validation_private.zip
 phase2_validation_private.zip
 phase2_evidence.zip
+phase3_lora_evidence.zip
+phase3_qlora_evidence.zip
 cpu_checks.json
 predictions.jsonl
 /data/

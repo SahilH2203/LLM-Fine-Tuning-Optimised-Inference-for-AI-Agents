@@ -1,0 +1,14 @@
+protocol: phase3-v1
+optimizer_steps: 1250
+expected_trainable: 18464768
+preflight_steps: 4
+checkpoint_budget_mib: 256
+frozen:
+  train:
+    selected: 10000
+    records: 5c8471294ef408bc1ea7115537e86851aae7706bdc2570cb3b758b16541f5ed1
+    ids: f92a0aec8400b251121963b90e48c5b8c95e7cc21f942e0eb7d93c9297b7c451
+  validation:
+    selected: 1000
+    records: 59fd84a0efc82d3cc0422e3726a888de3474395f1038a35946a4223cc8882d82
+    ids: b2d869c26ebd7d6ab264b4d16e69591322479488a75778c6aab90b0ae4baece0
