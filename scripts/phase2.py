@@ -420,6 +420,8 @@ def cpu_checks(output):
         "PHASE0_GPU_PROFILE",
         "PHASE2_GPU_ARCHIVE",
         "PHASE3_GPU_PREPARED",
+        "PHASE4_GPU_TRANSFER",
+        "PHASE4_GPU_VALIDATION",
         "PYTEST_ADDOPTS",
     ):
         env.pop(name, None)

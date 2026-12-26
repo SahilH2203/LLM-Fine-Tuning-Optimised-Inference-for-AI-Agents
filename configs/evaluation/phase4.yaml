@@ -1,0 +1,15 @@
+protocol: phase4-v1
+training_revision: 8c30536d42c1aa9947f55d4a3fadad7f287746a8
+baseline_revision: 035b1dc2f1bd281739c6f23e990fe10f11d17dc0
+selection_count: 200
+preflight_count: 8
+batch_size: 4
+candidate_steps: [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1250]
+token_files:
+  train.json: 10836f70e0a87b3bda760b156583c89759a2cad6ab8ba18711747bd5d3653098
+  validation.json: fc235f6633ecb52894434b349424404b4b817d690a43df6d7c92712807208f5f
+  order.json: a60d9ef8ac751aa03f6ca6883fd9e06829965d5f281e67a235b89cf80f20e1b6
+executed_order_sha256: 3e63766887a62dcbf2d429a5361233e324fc9a24c68a09bde0c42e7fc1c7b398
+step_tokens_sha256: a75ebe70a267699b9c6cd1caab3024f3b38b41613e3da54e7927f875d0bcbbb1
+expected_freeze_difference:
+  regex: ["2026.12.23", "2026.12.25"]

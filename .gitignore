@@ -52,6 +52,10 @@ phase2_validation_private.zip
 phase2_evidence.zip
 phase3_lora_evidence.zip
 phase3_qlora_evidence.zip
+phase3_lora_full.zip
+phase3_qlora_full.zip
+phase4_adapters_private.zip
+phase4_*_evidence.zip
 cpu_checks.json
 predictions.jsonl
 /data/
