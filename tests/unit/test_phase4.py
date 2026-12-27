@@ -1,12 +1,14 @@
 import json
+import sys
 from contextlib import ExitStack
 from importlib import import_module
+from struct import pack, unpack
 from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
 
-from scripts.phase4 import assert_comparable, restore_results
+from scripts.phase4 import assert_comparable, preflight_report, restore_results
 from src.data.dedup import digest
 from src.evaluation.selection import (
     compare_outputs,
@@ -18,7 +20,14 @@ from src.evaluation.selection import (
     validation_rows,
 )
 from src.export.artifacts import Bundle, BundleCheck, checkpoints, compare_evidence, find_input
-from src.export.runtime import AdapterModel, export_hashes, left_pad, standalone_integrity
+from src.export.runtime import (
+    AdapterModel,
+    adapter_state,
+    export_hashes,
+    left_pad,
+    standalone_integrity,
+    verify_adapter_tensors,
+)
 from src.repro import checksum, write_json
 from src.training.phase3 import CHECKPOINT_FILES
 
@@ -199,40 +208,154 @@ def test_validation_only_and_resume_identity(tmp_path):
 
 def test_native_switch_removes_previous_adapter(monkeypatch, tmp_path):
     log = []
+    adapters = {}
+    original = {"one": 1.0001, "two": 1.0002}
+
+    def add(name, config):
+        assert config.inference_mode
+        adapters[name] = ["float16", None]
+
+    def upcast(name, *, autocast_adapter_dtype):
+        assert autocast_adapter_dtype
+        adapters[name][0] = "float32"
+
+    def load(path, adapter_name, **kwargs):
+        dtype, _ = adapters[adapter_name]
+        value = original[adapter_name]
+        adapters[adapter_name][1] = (
+            value if dtype == "float32" else unpack("<e", pack("<e", value))[0]
+        )
+
+    def first(base, path, adapter_name, *, autocast_adapter_dtype, **kwargs):
+        add(adapter_name, SimpleNamespace(inference_mode=True))
+        upcast(adapter_name, autocast_adapter_dtype=autocast_adapter_dtype)
+        load(path, adapter_name)
+        return model
+
     model = SimpleNamespace(
-        load_adapter=lambda path, adapter_name, **kw: log.append(("load", adapter_name)),
+        add_adapter=add,
+        base_model=SimpleNamespace(_cast_adapter_dtype=upcast),
+        load_adapter=load,
         set_adapter=lambda name: log.append(("set", name)),
-        delete_adapter=lambda name: log.append(("delete", name)),
+        delete_adapter=adapters.pop,
         requires_grad_=lambda value: log.append(("requires_grad", value)),
         eval=lambda: None,
     )
     monkeypatch.setitem(
-        __import__("sys").modules,
+        sys.modules,
         "peft",
         SimpleNamespace(
-            PeftModel=SimpleNamespace(
-                from_pretrained=lambda base, path, adapter_name, **kw: (
-                    log.append(("first", adapter_name)),
-                    model,
-                )[1]
-            )
+            PeftModel=SimpleNamespace(from_pretrained=first),
+            LoraConfig=SimpleNamespace(from_pretrained=lambda path: SimpleNamespace()),
         ),
     )
     runtime = import_module("src.export.runtime")
-    monkeypatch.setattr(
-        runtime, "verify_adapter", lambda model, name, path, torch: log.append(("verify", name))
-    )
+
+    def verify(model, name, path, torch):
+        assert adapters == {name: ["float32", original[name]]}
+        assert log[-2:] == [("set", name), ("requires_grad", False)]
+
+    monkeypatch.setattr(runtime, "verify_adapter", verify)
     manager = AdapterModel.__new__(AdapterModel)
     manager.torch, manager.active, manager.model = None, None, object()
     manager.switch("one", tmp_path)
     manager.switch("two", tmp_path)
-    assert manager.active == "two"
-    assert ("delete", "one") in log and log[-1] == ("verify", "two")
+    manager.switch("one", tmp_path)
+    assert manager.active == "one"
+    assert [name for action, name in log if action == "set"] == ["one", "two", "one"]
     assert left_pad([{"prompt_token_ids": [1]}, {"prompt_token_ids": [2, 3]}], 0) == (
         [[0, 1], [2, 3]],
         [[0, 1], [1, 1]],
         2,
     )
+
+
+def test_adapter_mismatch_identifies_fp16_round_trip():
+    class Tensor:
+        shape = (1,)
+
+        def __init__(self, value, dtype="float32"):
+            self.value, self.dtype = value, dtype
+
+        def to(self, dtype):
+            value = unpack("<e", pack("<e", self.value))[0] if dtype == "float16" else self.value
+            return Tensor(value, dtype)
+
+        def __sub__(self, other):
+            return Tensor(self.value - other.value)
+
+        def abs(self):
+            return Tensor(abs(self.value))
+
+        def max(self):
+            return self
+
+        def item(self):
+            return self.value
+
+        def numel(self):
+            return 1
+
+    torch = SimpleNamespace(
+        float16="float16", float64="float64", equal=lambda a, b: a.value == b.value
+    )
+    expected = {"q_proj.lora_A.weight": Tensor(1.0001)}
+    verify_adapter_tensors("lora-0200", expected, expected, torch)
+    with pytest.raises(RuntimeError) as failure:
+        verify_adapter_tensors("lora-0200", expected, {"q_proj.lora_A.weight": Tensor(1.0)}, torch)
+    diagnostic = str(failure.value)
+    assert "lora-0200" in diagnostic and "q_proj.lora_A.weight" in diagnostic
+    assert "dtype=float32 shape=(1,)" in diagnostic and "max_abs_diff=" in diagnostic
+    assert "fp16_round_trip_explains_mismatch=True" in diagnostic
+    with pytest.raises(RuntimeError, match="expected dtype=float32.*actual dtype=float64"):
+        verify_adapter_tensors(
+            "lora-0200", expected, {"q_proj.lora_A.weight": Tensor(1.0001, "float64")}, torch
+        )
+
+
+def test_adapter_state_rejects_stale_layer_even_when_global_identity_matches(monkeypatch):
+    monkeypatch.setitem(sys.modules, "peft", SimpleNamespace(get_peft_model_state_dict=None))
+    monkeypatch.setitem(
+        sys.modules, "peft.tuners.lora.layer", SimpleNamespace(LoraLayer=SimpleNamespace)
+    )
+    layer = SimpleNamespace(
+        lora_A={"old": object(), "new": object()},
+        lora_B={"new": object()},
+        active_adapters=["new"],
+        merged=False,
+        disable_adapters=False,
+    )
+    model = SimpleNamespace(
+        active_adapters=["new"],
+        peft_config={"new": object()},
+        named_modules=lambda: [("q_proj", layer)],
+    )
+    with pytest.raises(RuntimeError, match="new: unexpected adapter state in LoRA layer q_proj"):
+        adapter_state(model, "new")
+
+
+def test_preflight_rejects_switch_record_from_old_revision(tmp_path, monkeypatch):
+    monkeypatch.setattr("scripts.phase4.git_state", lambda: {"commit": "fixed"})
+    source = tmp_path / "preflight-switching"
+    source.mkdir()
+    keys = ["lora-0100", "lora-1250", "lora-0100"]
+    write_json(
+        source / "lora.json",
+        {
+            "git_commit": "old",
+            "transfer_sha256": digest({}),
+            "sequence": keys,
+        },
+    )
+    rows = references()
+    with pytest.raises(ValueError, match="current sweep revision"):
+        preflight_report(
+            tmp_path,
+            {"preflight_ids": ["1"]},
+            {},
+            rows,
+            {"phase4": {"candidate_steps": [100, 1250]}},
+        )
 
 
 def test_export_requires_standalone_files_and_checksums(tmp_path):

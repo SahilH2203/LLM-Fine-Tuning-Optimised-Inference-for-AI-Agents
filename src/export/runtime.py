@@ -58,18 +58,62 @@ def setup_gpu(config, directory, backend):
     }
 
 
-def verify_adapter(model, name, path, torch):
+def adapter_state(model, name):
     from peft import get_peft_model_state_dict
-    from safetensors.torch import load_file
+    from peft.tuners.lora.layer import LoraLayer
 
     if model.active_adapters != [name] or set(model.peft_config) != {name}:
-        raise RuntimeError("Unexpected active or retained adapter")
+        raise RuntimeError(
+            f"{name}: active adapters={model.active_adapters}, retained={sorted(model.peft_config)}"
+        )
+    for key, layer in model.named_modules():
+        if isinstance(layer, LoraLayer) and (
+            set(layer.lora_A) != {name}
+            or set(layer.lora_B) != {name}
+            or layer.active_adapters != [name]
+            or layer.merged
+            or layer.disable_adapters
+        ):
+            raise RuntimeError(f"{name}: unexpected adapter state in LoRA layer {key}")
+    return {
+        key: tensor.detach().cpu()
+        for key, tensor in get_peft_model_state_dict(model, adapter_name=name).items()
+    }
+
+
+def verify_adapter_tensors(name, expected, actual, torch):
+    if not expected or actual.keys() != expected.keys():
+        raise RuntimeError(
+            f"{name}: adapter tensor keys differ; missing={sorted(expected.keys() - actual.keys())}, "
+            f"unexpected={sorted(actual.keys() - expected.keys())}"
+        )
+    for key, value in expected.items():
+        observed = actual[key]
+        if (
+            observed.dtype == value.dtype
+            and observed.shape == value.shape
+            and torch.equal(observed, value)
+        ):
+            continue
+        difference, round_trip = None, None
+        if observed.shape == value.shape and value.numel():
+            difference = (observed.to(torch.float64) - value.to(torch.float64)).abs().max().item()
+            rounded = value.to(torch.float16).to(value.dtype)
+            round_trip = not torch.equal(rounded, value) and torch.equal(
+                rounded, observed.to(value.dtype)
+            )
+        raise RuntimeError(
+            f"{name}: active adapter tensor {key} differs; expected dtype={value.dtype} "
+            f"shape={tuple(value.shape)}, actual dtype={observed.dtype} shape={tuple(observed.shape)}, "
+            f"max_abs_diff={difference}, fp16_round_trip_explains_mismatch={round_trip}"
+        )
+
+
+def verify_adapter(model, name, path, torch):
+    from safetensors.torch import load_file
+
     expected = load_file(path / "adapter_model.safetensors")
-    actual = get_peft_model_state_dict(model, adapter_name=name)
-    if actual.keys() != expected.keys() or any(
-        not torch.equal(actual[key].detach().cpu(), value) for key, value in expected.items()
-    ):
-        raise RuntimeError("Active adapter tensors differ from the verified checkpoint")
+    verify_adapter_tensors(name, expected, adapter_state(model, name), torch)
 
 
 class AdapterModel:
@@ -96,22 +140,58 @@ class AdapterModel:
                 raise RuntimeError("Native QLoRA base differs from the training representation")
 
     def switch(self, name, path):
-        from peft import PeftModel
+        from peft import LoraConfig, PeftModel
+
+        if name == self.active:
+            verify_adapter(self.model, name, path, self.torch)
+            return self.model
 
         if self.active is None:
             self.model = PeftModel.from_pretrained(
-                self.model, path, adapter_name=name, is_trainable=False
+                self.model,
+                path,
+                adapter_name=name,
+                is_trainable=False,
+                autocast_adapter_dtype=True,
             )
         else:
+            config = LoraConfig.from_pretrained(path)
+            config.inference_mode = True
+            self.model.add_adapter(name, config)
+            # PEFT 0.17.1 load_adapter casts after copying. Upcast the newly
+            # added LoRA tensors first, while they still contain initial values.
+            self.model.base_model._cast_adapter_dtype(name, autocast_adapter_dtype=True)
             self.model.load_adapter(path, adapter_name=name, is_trainable=False)
-            self.model.set_adapter(name)
-            self.model.delete_adapter(self.active)
         self.model.set_adapter(name)
+        if self.active is not None:
+            self.model.delete_adapter(self.active)
         self.model.requires_grad_(False)
         self.model.eval()
         verify_adapter(self.model, name, path, self.torch)
         self.active = name
         return self.model
+
+
+def verify_adapter_switching(config, torch, representation, paths):
+    from peft import PeftModel
+
+    references = {}
+    for name, path in paths.items():
+        fresh = AdapterModel(config, torch, representation)
+        model = PeftModel.from_pretrained(
+            fresh.model, path, adapter_name=name, is_trainable=False, autocast_adapter_dtype=True
+        )
+        verify_adapter(model, name, path, torch)
+        references[name] = adapter_state(model, name)
+        del model, fresh
+        release(torch)
+
+    shared = AdapterModel(config, torch, representation)
+    sequence = [*paths, next(iter(paths))]
+    for name in sequence:
+        model = shared.switch(name, paths[name])
+        verify_adapter_tensors(name, references[name], adapter_state(model, name), torch)
+    return shared, sequence
 
 
 def left_pad(prompts, pad):

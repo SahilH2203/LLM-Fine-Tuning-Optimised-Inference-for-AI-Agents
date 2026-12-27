@@ -25,7 +25,7 @@ The 26 adapter weights total approximately **1.79 GiB before ZIP compression**, 
 
 Use [the Kaggle notebook](../notebooks/phase4_kaggle.ipynb) with one T4, Python 3.11 and the `HF_TOKEN` secret. Supply the published full Git revision and select one stage per invocation. Use the isolated training profile for Transformers and PEFT. Use the serving profile for vLLM.
 
-Run the preflight for both methods. Each uses eight representative examples and checks left-padded batch generation against single-prompt output. Review the generated `preflight-review.json` for duration, peak memory, throughput, estimated sweep time and free storage. The CLI expects the reviewed report for a sweep. Full sweeps can be split by method, explicit steps or an inclusive checkpoint range.
+Run the preflight for both methods. Each loads steps 100 and 1250 independently, then checks an exact 100 → 1250 → 100 switch on a shared base against those references. It generates eight representative examples per checkpoint and checks left-padded batches against single-prompt output. Review the generated `preflight-review.json` for duration, peak memory, throughput, estimated sweep time and free storage. The CLI expects the reviewed report for a sweep. Full sweeps can be split by method, explicit steps or an inclusive checkpoint range.
 
 ```sh
 python -m scripts.phase4 preflight --validation "$VALIDATION" --transfer "$ADAPTERS" --method lora
@@ -39,6 +39,8 @@ python -m scripts.phase4 select --validation "$VALIDATION" --transfer "$ADAPTERS
 Complete all candidates for both methods before invoking `select`. Quotas are proportional to call count first and prompt-length band second, with seed 42 and original validation ordering. The frozen plan records the source hashes, IDs, protocol and candidates. Greedy predictions use the common native template and 1,536/512/2,048 limits. Rank independently by exact-call count, then schema-valid count, then earliest step. The leaderboard reports the runner-up gap.
 
 Predictions are written as atomic, checksum-checked batches with unique IDs. A failed batch leaves a failure event and the prior committed batches. To resume, persist the private output tree before Kaggle ends, attach it read-only in the next session, and run `python -m scripts.phase4 restore --source "$PREVIOUS_OUTPUT"`. Restore each disjoint range as needed. The command accepts identical files and rejects conflicting copies. Use the same revision, inputs and inference environment. Preserve the selection ledgers alongside `winners.json` because evaluation and merge revalidate the rankings.
+
+After the adapter precision fix or any other Git revision change, preserve the prior output tree as private evidence. In the notebook configuration, set the new `GIT_REVISION`, choose a new `ROOT`, and leave `RESTORE = None`. Rerun the setup cells, then use the existing execution cell for `preflight` with each method, `preflight-report`, and both full `sweep` runs using `REVIEWED = True`, `START_STEP = 100` and `END_STEP = 1250`. The earlier candidate results remain tied to their original revision. Resume partial results only within the new revision and matching environment.
 
 ## Evaluate and merge
 

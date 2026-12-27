@@ -21,7 +21,8 @@ from src.evaluation.selection import phase4_config, validation_rows
 from src.evaluation.validation import prepare_prompts
 from src.export.artifacts import BundleCheck, candidate_id
 from src.export.runtime import (AdapterModel, local_tokenizer, make_transformers_generator,
-                                merge_export, reload_model, setup_gpu, standalone_integrity, verify_batch)
+                                merge_export, reload_model, setup_gpu, standalone_integrity,
+                                verify_adapter_switching, verify_batch)
 from src.training.model import tokenizer_for
 
 stage, method, transfer, validation, directory = sys.argv[1:]
@@ -44,12 +45,16 @@ else:
             merge_export(cfg, torch, bundle.manifest["candidates"][key], key,
                          bundle.materialize(key, root / "merge-adapters"), export, rows, env)
         else:
-            adapter = AdapterModel(cfg, torch, "nf4-adapter" if method == "qlora" else "fp16-adapter")
             tokenizer = tokenizer_for(cfg)
             prompts = prepare_prompts(rows, tokenizer, cfg)
-            for step in (100, 1250):
-                key = candidate_id(method, step)
-                model = adapter.switch(key, bundle.materialize(key, root / "adapters"))
+            paths = {candidate_id(method, step): bundle.materialize(candidate_id(method, step), root / "adapters")
+                     for step in (100, 1250)}
+            adapter, sequence = verify_adapter_switching(
+                cfg, torch, "nf4-adapter" if method == "qlora" else "fp16-adapter", paths
+            )
+            assert sequence == [*paths, next(iter(paths))]
+            for key, path in paths.items():
+                model = adapter.switch(key, path)
                 infer, _ = make_transformers_generator(model, tokenizer, cfg, torch)
                 verify_batch(infer, prompts[:2])
 """

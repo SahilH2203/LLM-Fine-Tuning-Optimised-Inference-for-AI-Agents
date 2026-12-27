@@ -42,6 +42,7 @@ from src.export.runtime import (
     reload_model,
     setup_gpu,
     standalone_integrity,
+    verify_adapter_switching,
     verify_batch,
 )
 from src.repro import Pending, checksum, git_state, write_json
@@ -87,37 +88,58 @@ def make_identity(
     }
 
 
+def preflight_candidates(config, method):
+    steps = config["phase4"]["candidate_steps"]
+    return [candidate_id(method, step) for step in (steps[0], steps[-1])]
+
+
 def preflight_report(root, plan, transfer, rows, config):
     preflight = ordered_rows(rows, plan["preflight_ids"])
+    revision = git_state()["commit"]
     output = {}
     for method in METHODS:
-        key = candidate_id(method, config["phase4"]["candidate_steps"][-1])
-        path = root / "preflight" / key
-        identity = read_json(path / "identity.json")
+        keys = preflight_candidates(config, method)
+        switch_path = root / "preflight-switching" / f"{method}.json"
+        switching = read_json(switch_path)
         if (
-            identity["plan_sha256"] != digest(plan)
-            or identity["source"] != transfer["candidates"][key]
-            or identity["scope"] != "preflight"
-            or identity["backend"] != "transformers"
-            or identity["mode"] != "greedy"
-            or identity["representation"]
-            != ("nf4-adapter" if method == "qlora" else "fp16-adapter")
+            switching["git_commit"] != revision
+            or switching["transfer_sha256"] != digest(transfer)
+            or switching["sequence"] != [*keys, keys[0]]
         ):
-            raise ValueError("Preflight evidence does not match the sweep")
-        verify_run(path, identity)
-        predictions, metrics = score_run(path, identity, preflight)
-        if any(row["runtime_failure"] for row in predictions):
-            raise ValueError("Preflight contains failed generations")
-        duration = metrics["timing"]["sum_batch_wall_seconds"]
-        tokens = sum(row["generated_tokens"] for row in predictions)
+            raise ValueError("Adapter switching preflight differs from the current sweep revision")
+        duration = tokens = peak = 0
+        for key in keys:
+            path = root / "preflight" / key
+            identity = read_json(path / "identity.json")
+            if (
+                identity["git_commit"] != revision
+                or identity["environment"] != switching["environment"]
+                or identity["plan_sha256"] != digest(plan)
+                or identity["source"] != transfer["candidates"][key]
+                or identity["scope"] != "preflight"
+                or identity["backend"] != "transformers"
+                or identity["mode"] != "greedy"
+                or identity["representation"]
+                != ("nf4-adapter" if method == "qlora" else "fp16-adapter")
+            ):
+                raise ValueError("Preflight evidence does not match the sweep")
+            verify_run(path, identity)
+            predictions, metrics = score_run(path, identity, preflight)
+            if any(row["runtime_failure"] for row in predictions):
+                raise ValueError("Preflight contains failed generations")
+            duration += metrics["timing"]["sum_batch_wall_seconds"]
+            tokens += sum(row["generated_tokens"] for row in predictions)
+            peak = max(peak, metrics["peak_allocated_bytes"])
+        examples = len(preflight) * len(keys)
         output[method] = {
             "seconds": duration,
-            "examples_per_second": len(preflight) / duration,
+            "examples_per_second": examples / duration,
             "tokens_per_second": tokens / duration,
-            "peak_allocated_bytes": metrics["peak_allocated_bytes"],
+            "peak_allocated_bytes": peak,
+            "switching_sha256": checksum(switch_path),
             "estimated_sweep_seconds": duration
             * len(plan["selected_ids"])
-            / len(preflight)
+            / examples
             * len(config["phase4"]["candidate_steps"]),
         }
     return {
@@ -133,7 +155,7 @@ def sweep(args, config, root, rows, plan, bundle, stage):
     possible = config["phase4"]["candidate_steps"]
     if stage == "preflight":
         rows = ordered_rows(rows, plan["preflight_ids"])
-        steps = [possible[-1]]
+        steps = [possible[0], possible[-1]]
     else:
         rows = ordered_rows(rows, plan["selected_ids"])
         if args.steps and (args.start_step is not None or args.end_step is not None):
@@ -150,12 +172,33 @@ def sweep(args, config, root, rows, plan, bundle, stage):
         if approval != required:
             raise ValueError("Review the checksum-verified preflight report for both methods first")
     torch, context = setup_gpu(config, root / "hardware" / method, "transformers")
+    if stage == "selection":
+        switching = read_json(root / "preflight-switching" / f"{method}.json")
+        if switching["environment"] != context:
+            raise ValueError("Sweep environment differs from the adapter switching preflight")
     tokenizer = tokenizer_for(config)
     prompts = prepare_prompts(rows, tokenizer, config, verify_training_prefix=True)
     representation = "nf4-adapter" if method == "qlora" else "fp16-adapter"
     settings = generation_settings(config, tokenizer)
     adapter = None
     with TemporaryDirectory(dir=root) as temp:
+        if stage == "preflight":
+            paths = {
+                key: bundle.materialize(key, Path(temp))
+                for key in preflight_candidates(config, method)
+            }
+            adapter, sequence = verify_adapter_switching(config, torch, representation, paths)
+            record = root / "preflight-switching" / f"{method}.json"
+            record.parent.mkdir(parents=True, exist_ok=True)
+            assert_identity(
+                record,
+                {
+                    "git_commit": git_state()["commit"],
+                    "environment": context,
+                    "transfer_sha256": digest(bundle.manifest),
+                    "sequence": sequence,
+                },
+            )
         for step in steps:
             key = candidate_id(method, step)
             candidate = bundle.manifest["candidates"][key]
@@ -479,7 +522,8 @@ def evidence_export(root, destination):
             root / "phase3-verification.json",
             root / "preflight-review.json",
             root / "winners.json",
-        ],
+        ]
+        + sorted(root.glob("preflight-switching/*.json")),
         "exports": sorted(root.glob("models/*/export_provenance.json"))
         + sorted(root.glob("models/*/export_checksums.json")),
         "comparison": [root / "comparison.json"] + sorted(root.glob("evaluation/*/pending.json")),
@@ -506,6 +550,7 @@ def restore_results(source, root):
         raise ValueError("Restore into a separate writable workspace")
     allowed = {
         "preflight",
+        "preflight-switching",
         "selection",
         "evaluation",
         "selection-plan.json",
