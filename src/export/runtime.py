@@ -217,21 +217,48 @@ def generation_settings(config, tokenizer, stop_ids=None):
     }
 
 
-def make_transformers_generator(model, tokenizer, config, torch, stop_ids=None):
+def transformers_greedy_options(model, tokenizer, settings):
     from transformers import GenerationConfig
 
+    expected = {
+        "do_sample": False,
+        "num_beams": 1,
+        "num_return_sequences": 1,
+        "temperature": 1.0,
+        "top_k": 50,
+        "top_p": 1.0,
+        "repetition_penalty": settings["repetition_penalty"],
+        "max_new_tokens": settings["max_tokens"],
+        "use_cache": True,
+        "pad_token_id": tokenizer.pad_token_id,
+        "eos_token_id": settings["stop_token_ids"],
+        "bos_token_id": tokenizer.bos_token_id,
+    }
+    # 4.55.4 still backfills unset special tokens with use_model_defaults=False.
+    # The explicit BOS kwarg is applied after that fallback, even when it is None.
+    options = {
+        "generation_config": GenerationConfig(**expected),
+        "use_model_defaults": False,
+        "bos_token_id": tokenizer.bos_token_id,
+    }
+    effective, _ = model._prepare_generation_config(**options)
+    actual = {key: getattr(effective, key) for key in expected}
+    mode = effective.get_generation_mode().value
+    if (
+        actual != expected
+        or mode != "greedy_search"
+        or actual["pad_token_id"] is None
+        or actual["repetition_penalty"] != 1.0
+    ):
+        raise RuntimeError(f"Unexpected Transformers decoding settings: {mode}, {actual}")
+    return options
+
+
+def make_transformers_generator(model, tokenizer, config, torch, stop_ids=None):
     settings = generation_settings(config, tokenizer, stop_ids)
     stops = settings["stop_token_ids"]
     maximum = settings["max_tokens"]
-    decoding = GenerationConfig(
-        do_sample=False,
-        num_beams=1,
-        max_new_tokens=maximum,
-        use_cache=True,
-        pad_token_id=tokenizer.pad_token_id,
-        eos_token_id=stops,
-        bos_token_id=tokenizer.bos_token_id,
-    )
+    decoding_options = transformers_greedy_options(model, tokenizer, settings)
     model.eval()
 
     def infer(prompts):
@@ -242,7 +269,7 @@ def make_transformers_generator(model, tokenizer, config, torch, stop_ids=None):
             outputs = model.generate(
                 input_ids=torch.tensor(ids, device="cuda"),
                 attention_mask=torch.tensor(mask, device="cuda"),
-                generation_config=decoding,
+                **decoding_options,
             )
         torch.cuda.synchronize()
         elapsed = perf_counter() - start

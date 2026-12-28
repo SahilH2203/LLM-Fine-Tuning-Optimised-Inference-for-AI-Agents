@@ -1,6 +1,7 @@
 import json
 import sys
 from contextlib import ExitStack
+from copy import copy
 from importlib import import_module
 from struct import pack, unpack
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from src.export.runtime import (
     export_hashes,
     left_pad,
     standalone_integrity,
+    transformers_greedy_options,
     verify_adapter_tensors,
 )
 from src.repro import checksum, write_json
@@ -43,6 +45,99 @@ def references(count=10):
         }
         for i in range(count)
     ]
+
+
+def test_transformers_greedy_overrides_model_defaults(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "transformers", SimpleNamespace(GenerationConfig=SimpleNamespace)
+    )
+    tokenizer = SimpleNamespace(pad_token_id=0, bos_token_id=None)
+    settings = {"max_tokens": 512, "stop_token_ids": [2, 3], "repetition_penalty": 1.0}
+
+    def prepare(generation_config, *, use_model_defaults=None, **kwargs):
+        effective = copy(generation_config)
+        effective.bos_token_id = 3
+        if use_model_defaults is not False:
+            effective.do_sample = True
+            effective.repetition_penalty = 1.1
+        for key, value in kwargs.items():
+            setattr(effective, key, value)
+        effective.get_generation_mode = lambda: SimpleNamespace(
+            value="sample" if effective.do_sample else "greedy_search"
+        )
+        return effective, {}
+
+    model = SimpleNamespace(_prepare_generation_config=prepare)
+    options = transformers_greedy_options(model, tokenizer, settings)
+    assert options["use_model_defaults"] is False
+    assert "bos_token_id" in options and options["bos_token_id"] is None
+    effective, _ = prepare(**options)
+    assert effective.eos_token_id == [2, 3]
+    assert effective.pad_token_id == 0
+    assert effective.max_new_tokens == 512
+    assert effective.num_beams == effective.num_return_sequences == 1
+    assert effective.do_sample is False and effective.repetition_penalty == 1.0
+
+    def sampling_model(**kwargs):
+        kwargs["use_model_defaults"] = True
+        return prepare(**kwargs)
+
+    with pytest.raises(RuntimeError, match="Unexpected Transformers decoding settings: sample"):
+        transformers_greedy_options(
+            SimpleNamespace(_prepare_generation_config=sampling_model), tokenizer, settings
+        )
+
+
+def test_pinned_transformers_greedy_survives_local_reload(tmp_path):
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    if transformers.__version__ != "4.55.4":
+        pytest.skip("Requires Transformers 4.55.4")
+    from transformers import AutoModelForCausalLM, GenerationConfig, GPT2Config, GPT2LMHeadModel
+
+    torch.manual_seed(42)
+    model = GPT2LMHeadModel(
+        GPT2Config(
+            vocab_size=16,
+            n_positions=16,
+            n_embd=8,
+            n_head=1,
+            n_layer=1,
+            bos_token_id=3,
+            eos_token_id=2,
+            pad_token_id=0,
+        )
+    ).eval()
+    model.generation_config = GenerationConfig(
+        do_sample=True,
+        temperature=0.7,
+        top_k=20,
+        top_p=0.8,
+        repetition_penalty=1.1,
+        bos_token_id=3,
+        eos_token_id=2,
+        pad_token_id=0,
+    )
+    model.save_pretrained(tmp_path)
+    reloaded = AutoModelForCausalLM.from_pretrained(tmp_path, local_files_only=True).eval()
+    tokenizer = SimpleNamespace(pad_token_id=0, bos_token_id=None)
+    settings = {"max_tokens": 4, "stop_token_ids": [2, 3], "repetition_penalty": 1.0}
+    options = transformers_greedy_options(reloaded, tokenizer, settings)
+
+    legacy, _ = reloaded._prepare_generation_config(options["generation_config"])
+    assert legacy.do_sample and legacy.repetition_penalty == 1.1
+    batch = {
+        "input_ids": torch.tensor([[0, 4, 5], [6, 7, 8]]),
+        "attention_mask": torch.tensor([[0, 1, 1], [1, 1, 1]]),
+    }
+    actual = reloaded.generate(**batch, **options)
+    expected = model.generate(**batch, **transformers_greedy_options(model, tokenizer, settings))
+    assert torch.equal(actual, expected)
+    assert torch.equal(actual, reloaded.generate(**batch, **options))
+    assert (
+        reloaded.generation_config.do_sample
+        and reloaded.generation_config.repetition_penalty == 1.1
+    )
 
 
 def test_stratification_and_order():
