@@ -77,3 +77,19 @@ python -m scripts.phase4 evidence
 The comparison records separate backends and modes, paired percentage-point differences, 2,000-resample intervals and changed, corrected and newly incorrect IDs. It separates QLoRA's NF4-to-FP16 change from the FP16 adapter-to-merge change. Compatible pairs must use the same backend, prompt IDs and decoding settings. Keep full predictions and model weights separately from the compact evidence. Retain both FP16 exports for future evaluation.
 
 CPU verification uses `python -m scripts.phase2 cpu-checks --output artifacts/phase4/cpu-verification`. The opt-in T4 tests use `PHASE4_GPU_TRANSFER` and `PHASE4_GPU_VALIDATION` in the isolated training environment with pytest.
+
+## Controlled schema ordering
+
+The default constrained vLLM condition keeps `name` before `arguments`. The additional `arguments-first` condition changes only the order of those two call properties. It keeps the same envelope, stop tokens, scoring, checkpoints and validation IDs. Run all three arms with both orders before interpreting the validation ablation. The 64-example diagnostic is exploratory.
+
+In the serving environment, use a fresh results root and point the continuation at the private workspace with the 13 complete evaluations and the original separate model directories.
+
+```sh
+python -m scripts.phase4 --root "$NEW_ROOT" continue-ordering \
+  --source "$PREVIOUS_ROOT" --validation "$VALIDATION" --baseline-root "$PHASE2_INPUTS" \
+  --lora-export "$ORIGINAL_MODELS/lora" --qlora-export "$ORIGINAL_MODELS/qlora"
+```
+
+On Kaggle this is also available as `STAGE = "continue-ordering"` in the serving profile. Set `ORDERING_SOURCE` to the original results root, `EXTERNAL_MODELS` to the original model parent, and `BASELINES` to the extracted Phase 2 input tree. Leave `RESTORE = None` for this stage. The continuation verifies and restores the old ledgers under their original identities, resolves the complete baseline snapshots, and checks the existing serving environment before resuming or running only the three new arms. Rerun the same command in the same root to resume. A single arm can be launched using `evaluate --backend vllm --mode constrained --schema-order arguments-first`.
+
+For a fresh Kaggle session, mount the private complete results backup, original standalone exports and extracted Phase 2 inputs. Keep the original exports mounted read-only and set their paths in the command. If the ablation was interrupted, run `python -m scripts.phase4 --root "$NEW_ROOT" restore --source "$PARTIAL_ORDERING_BACKUP"`, then run the continuation with the same published revision and serving freeze. Keep the original 13-run backup separate and available. A new GPU profile or a different environment fails the matched comparison. Archive the full results separately from the compact selection, exports and comparison ZIPs. The opt-in serving test uses `PHASE4_ORDERING_GPU_VALIDATION`.

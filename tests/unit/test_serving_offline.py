@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from src.serving.offline import check_xgrammar
+from src.serving.offline import check_xgrammar, schema_serialization
 
 
 @pytest.fixture
@@ -32,6 +32,18 @@ def test_xgrammar_schema_preserves_call_property_order(fake_xgrammar):
     (serialized,), _ = compile_schema.call_args
     call_schema = json.loads(serialized)["properties"]["calls"]["items"]
     assert list(call_schema["properties"]) == ["name", "arguments"]
+
+
+def test_xgrammar_checks_arguments_first_and_rejects_reverse(fake_xgrammar):
+    module, matcher = fake_xgrammar
+    matcher.accept_string.side_effect = [True, True, False, False, False]
+    check_xgrammar(object(), 128, "arguments-first", verify_order=True)
+    module.GrammarCompiler.return_value.compile_json_schema.assert_called_once_with(
+        schema_serialization("arguments-first")
+    )
+    for index, order in ((1, ["arguments", "name"]), (-1, ["name", "arguments"])):
+        text = matcher.accept_string.call_args_list[index].args[0]
+        assert list(json.loads(text)["calls"][0]) == order
 
 
 @pytest.mark.parametrize(

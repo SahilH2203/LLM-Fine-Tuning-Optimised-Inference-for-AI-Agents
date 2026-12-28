@@ -1,6 +1,7 @@
 import argparse
 import json
 import shutil
+import subprocess
 import sys
 from contextlib import ExitStack
 from pathlib import Path
@@ -11,7 +12,18 @@ from src.config import project_path
 from src.data.audit import archive
 from src.data.dedup import digest
 from src.evaluation.baseline import assert_identity, read_json
-from src.evaluation.scoring import ENVELOPE_SCHEMA, score_prediction
+from src.evaluation.ordering import (
+    MODELS,
+    TRANSFORMERS_RUNS,
+    ablation_pairs,
+    assert_ordering_pair,
+    call_order_diagnostics,
+    call_subgroups,
+    evaluation_name,
+    verify_evaluation_identity,
+    vllm_run,
+)
+from src.evaluation.scoring import score_prediction
 from src.evaluation.selection import (
     compare_outputs,
     finalize_selection,
@@ -46,6 +58,7 @@ from src.export.runtime import (
     verify_batch,
 )
 from src.repro import Pending, checksum, git_state, write_json
+from src.serving.offline import SCHEMA_ORDERS, schema_identity, schema_serialization
 from src.training.data import training_config
 from src.training.model import tokenizer_for
 
@@ -252,7 +265,7 @@ def evaluate(args, config, root, rows, plan, bundle):
         raise ValueError("Select a training method")
     backend = args.backend
     label = role if role in {"control", "control-nf4"} else f"{method}-{role}"
-    directory = root / "evaluation" / f"{label}-{backend}-{mode}"
+    directory = root / "evaluation" / evaluation_name(label, backend, mode, args.schema_order)
     if backend == "vllm" and role not in {"merged", "control"}:
         raise ValueError("Use Transformers for native adapters and the NF4 control")
     if role == "control-nf4" and method is not None:
@@ -272,6 +285,20 @@ def evaluate(args, config, root, rows, plan, bundle):
             raise ValueError("Export belongs to the other method")
         source = {**provenance["source"], "export_sha256": export_sha}
         representation = "standalone-fp16"
+    manifest_path = directory / "manifest.json"
+    if manifest_path.is_file() and read_json(manifest_path)["status"] == "PASS":
+        identity, _, schema = completed_evaluation(directory, rows, plan, config)
+        if (
+            identity["backend"],
+            identity["mode"],
+            identity["source"],
+            identity["representation"],
+        ) != (backend, mode, source, representation) or (
+            schema and schema["order"] != (args.schema_order or "name-first")
+        ):
+            raise ValueError(f"Existing completed evaluation has a different identity: {directory}")
+        print(f"Verified existing PASS {directory.name}")
+        return
     if backend == "transformers" and mode == "constrained":
         directory.mkdir(parents=True, exist_ok=True)
         write_json(
@@ -288,6 +315,13 @@ def evaluate(args, config, root, rows, plan, bundle):
             "Native constrained compatibility is pending. Greedy results are independent."
         )
     torch, context = setup_gpu(config, root / "hardware" / backend, backend)
+    legacy = None
+    if args.schema_order == "arguments-first":
+        reference = root / "evaluation" / vllm_run(label, "name-first")
+        if reference.is_dir():
+            legacy, _, _ = completed_evaluation(reference, rows, plan, config)
+            if any(legacy["environment"].get(field) != value for field, value in context.items()):
+                raise ValueError(f"Current serving environment differs from {reference.name}")
     tokenizer = (
         local_tokenizer(model_dir, config, rows, provenance)
         if provenance
@@ -298,7 +332,13 @@ def evaluate(args, config, root, rows, plan, bundle):
     with TemporaryDirectory(dir=root) as temp:
         if backend == "vllm":
             infer, settings, runtime = make_vllm_generator(
-                model_dir if provenance else None, tokenizer, config, mode, torch, stop_ids
+                model_dir if provenance else None,
+                tokenizer,
+                config,
+                mode,
+                torch,
+                stop_ids,
+                schema_order=args.schema_order or "name-first",
             )
             context.update(runtime)
         else:
@@ -325,7 +365,16 @@ def evaluate(args, config, root, rows, plan, bundle):
             source,
             settings,
         )
+        if legacy:
+            assert_ordering_pair(legacy, identity, config, within_model=True)
         run_batches(directory, identity, rows, prompts, infer)
+
+
+def completed_evaluation(path, rows, plan, config):
+    identity = read_json(path / "identity.json")
+    schema = verify_evaluation_identity(path.name, identity, rows, plan, config)
+    verify_run(path, identity)
+    return identity, score_run(path, identity, rows)[0], schema
 
 
 def phase2_snapshot(directory, rows, config):
@@ -339,7 +388,13 @@ def phase2_snapshot(directory, rows, config):
         or identity["settings"]["git_commit"] != config["phase4"]["baseline_revision"]
         or manifest["status"] != "PASS"
         or manifest["identity"] != identity
-        or (identity["mode"] == "B1" and identity["structured_schema"] != ENVELOPE_SCHEMA)
+        or (
+            identity["mode"] == "B1"
+            and (
+                json.dumps(identity["structured_schema"], sort_keys=False) != schema_serialization()
+                or identity["structured_backend"] != config["structured_backend"]
+            )
+        )
     ):
         raise ValueError("Phase 2 baseline identity differs from the verified protocol")
     path = directory / "predictions.jsonl"
@@ -412,7 +467,7 @@ def assert_comparable(left, right):
 
 def comparison(args, root, rows, plan, config):
     folders = root / "evaluation"
-    available, pending, results = {}, {}, {}
+    available, pending, results, schemas = {}, {}, {}, {}
     for path in sorted(folders.iterdir()) if folders.is_dir() else []:
         if (path / "pending.json").is_file():
             pending[path.name] = read_json(path / "pending.json")["reason"]
@@ -421,11 +476,9 @@ def comparison(args, root, rows, plan, config):
         if read_json(path / "manifest.json")["status"] != "PASS":
             pending[path.name] = "Prediction ledger is incomplete."
             continue
-        identity = read_json(path / "identity.json")
-        if identity["plan_sha256"] != digest(plan) or identity["scope"] != "full-validation":
-            raise ValueError(f"Unexpected evaluation run identity: {path.name}")
-        verify_run(path, identity)
-        available[path.name] = (identity, score_run(path, identity, rows)[0])
+        identity, scored, schema = completed_evaluation(path, rows, plan, config)
+        available[path.name] = (identity, scored)
+        schemas[path.name] = schema
     if args.baseline:
         for mode, label in (("greedy", "B0"), ("constrained", "B1")):
             available[label] = phase2_snapshot(
@@ -433,6 +486,7 @@ def comparison(args, root, rows, plan, config):
             )
             if available[label][0]["mode"] != mode:
                 raise ValueError("Baseline decoding mode differs from its role")
+            schemas[label] = schema_identity() if label == "B1" else None
     pairs = {
         "lora_merge": ("lora-native-transformers-greedy", "lora-merged-transformers-greedy"),
         "qlora_quantization": (
@@ -463,14 +517,12 @@ def comparison(args, root, rows, plan, config):
     for method in METHODS:
         for mode, label in (("greedy", "B0"), ("constrained", "B1")):
             pairs[f"{method}_merged_vs_{label}"] = (label, f"{method}-merged-vllm-{mode}")
-            pairs[f"{method}_merged_vs_vllm_control_{mode}"] = (
-                f"control-vllm-{mode}",
-                f"{method}-merged-vllm-{mode}",
-            )
         pending.setdefault(
             f"{method}-native-transformers-constrained",
             "Equivalent native constrained decoding is pending compatibility verification.",
         )
+    ablations = {name: (a, b, within) for name, a, b, within in ablation_pairs()}
+    pairs.update({key: (a, b) for key, (a, b, _) in ablations.items()})
     for label, (a, b) in pairs.items():
         if a not in available or b not in available:
             pending[label] = (
@@ -479,7 +531,12 @@ def comparison(args, root, rows, plan, config):
             continue
         (left, left_rows), (right, right_rows) = available[a], available[b]
         try:
-            assert_comparable(left, right)
+            if label in ablations:
+                assert_ordering_pair(left, right, config, within_model=ablations[label][2])
+            else:
+                assert_comparable(left, right)
+                if schemas[a] != schemas[b]:
+                    raise ValueError("Comparison requires identical schema fingerprints")
         except ValueError as error:
             pending[label] = str(error)
             continue
@@ -505,8 +562,18 @@ def comparison(args, root, rows, plan, config):
         "scope": "frozen selected validation",
         "plan_sha256": digest(plan),
         "runs": {
-            key: {"identity": identity, "metrics": summarize(preds)}
+            key: {
+                "identity": identity,
+                "metrics": summarize(preds),
+                "schema": schemas[key],
+                "call_subgroups": call_subgroups(preds),
+            }
             for key, (identity, preds) in available.items()
+        },
+        "ordering_diagnostics": {
+            key: call_order_diagnostics(preds)
+            for key, (identity, preds) in available.items()
+            if identity["backend"] == "vllm"
         },
         "comparisons": results,
         "pending": pending,
@@ -514,8 +581,43 @@ def comparison(args, root, rows, plan, config):
     }
 
 
-def evidence_export(root, destination):
+def evidence_export(root, destination, exports=None):
     destination.mkdir(parents=True, exist_ok=True)
+    compared = read_json(root / "comparison.json") if (root / "comparison.json").is_file() else {}
+    exports = exports or {}
+    export_files = {}
+    for method in METHODS:
+        model = exports.get(method, root / "models" / method)
+        expected = {
+            row["identity"]["source"]["export_sha256"]
+            for name, row in compared.get("runs", {}).items()
+            if name.startswith(f"{method}-merged-")
+        }
+        if expected or method in exports:
+            provenance = read_json(model / "export_provenance.json")
+            ledger = read_json(model / "export_checksums.json")
+            if (
+                expected
+                and expected != {digest(ledger)}
+                or provenance["source"]["method"] != method
+                or ledger.get("export_provenance.json")
+                != checksum(model / "export_provenance.json")
+            ):
+                raise ValueError(
+                    f"Export evidence does not match evaluated {method} model: {model}"
+                )
+        for leaf in ("export_provenance.json", "export_checksums.json"):
+            if (model / leaf).is_file():
+                export_files[f"models--{method}--{leaf}"] = model / leaf
+    evaluations = [
+        root / "evaluation" / name / leaf
+        for name in compared.get("runs", {})
+        if name not in {"B0", "B1"}
+        for leaf in ("identity.json", "manifest.json", "metrics.json")
+    ]
+    for member in evaluations:
+        if not member.is_file():
+            raise ValueError(f"Missing verified evaluation evidence: {member}")
     groups = {
         "selection": [
             root / "selection-plan.json",
@@ -523,20 +625,33 @@ def evidence_export(root, destination):
             root / "preflight-review.json",
             root / "winners.json",
         ]
-        + sorted(root.glob("preflight-switching/*.json")),
-        "exports": sorted(root.glob("models/*/export_provenance.json"))
-        + sorted(root.glob("models/*/export_checksums.json")),
-        "comparison": [root / "comparison.json"] + sorted(root.glob("evaluation/*/pending.json")),
+        + sorted(root.glob("preflight-switching/*.json"))
+        + sorted(
+            path
+            for path in root.glob("selection/*/*.json")
+            if path.name in {"identity.json", "manifest.json", "metrics.json"}
+        ),
+        "comparison": [root / "comparison.json", root / "schema-orders.json"]
+        + sorted(root.glob("evaluation/*/pending.json"))
+        + evaluations,
     }
-    for label, group in groups.items():
-        files = [path for path in group if path.is_file()]
+    for label, files in {
+        **{
+            label: {
+                path.relative_to(root).as_posix().replace("/", "--"): path
+                for path in group
+                if path.is_file()
+            }
+            for label, group in groups.items()
+        },
+        "exports": export_files,
+    }.items():
         if not files:
             continue
         staged = destination / label
         staged.mkdir(exist_ok=True)
         members = []
-        for path in files:
-            name = path.relative_to(root).as_posix().replace("/", "--")
+        for name, path in files.items():
             shutil.copyfile(path, staged / name)
             members.append(name)
         write_json(
@@ -556,6 +671,7 @@ def restore_results(source, root):
         "selection-plan.json",
         "preflight-review.json",
         "winners.json",
+        "phase3-verification.json",
     }
     copies = []
     for path in source.iterdir():
@@ -576,6 +692,156 @@ def restore_results(source, root):
         temporary = target.with_name(f".{target.name}.restore")
         shutil.copyfile(item, temporary)
         temporary.replace(target)
+
+
+def resolve_phase2_baseline(root, rows, config):
+    locations = []
+    for path in sorted(root.rglob("full-B0")):
+        parent = path.parent
+        if any(
+            part.startswith(("export", "compact", "evidence"))
+            for part in parent.relative_to(root).parts
+        ):
+            continue
+        if all((parent / f"full-{mode}" / "predictions.jsonl").is_file() for mode in ("B0", "B1")):
+            locations.append(parent)
+    if not locations:
+        raise ValueError(f"No complete Phase 2 B0/B1 baseline directories under {root}")
+    signatures = []
+    for location in locations:
+        signatures.append(
+            [
+                (
+                    phase2_snapshot(location / f"full-{mode}", rows, config)[0],
+                    checksum(location / f"full-{mode}" / "predictions.jsonl"),
+                )
+                for mode in ("B0", "B1")
+            ]
+        )
+    if any(signature != signatures[0] for signature in signatures[1:]):
+        raise ValueError("Discovered conflicting complete Phase 2 baselines")
+    return min(locations, key=lambda path: (path.name != "phase2-runs", len(path.parts), path))
+
+
+def checked_ordering_run(root, name, rows, plan, config, *, expected_order=None):
+    identity, predictions, schema = completed_evaluation(
+        root / "evaluation" / name, rows, plan, config
+    )
+    if expected_order:
+        counts = call_order_diagnostics(predictions)["call_fields"]
+        if schema["order"] != expected_order or not counts or set(counts) != {expected_order}:
+            raise ValueError(
+                f"Generated property order contradicts {expected_order}: {name}, {counts}"
+            )
+    return identity, predictions
+
+
+def continue_ordering(args, root, config):
+    from scripts.phase2 import package_freeze
+
+    rows, plan = prepare_inputs(args, config)
+    source = project_path(args.source)
+    baseline = resolve_phase2_baseline(project_path(args.baseline_root), rows, config)
+    freeze = package_freeze()[1]
+    revision = git_state()
+    if not revision["commit"] or revision["dirty"] is not False:
+        raise ValueError("Continuation requires a clean published Git revision")
+    winners = read_json(source / "winners.json")
+    exports = {method: project_path(getattr(args, f"{method}_export")) for method in METHODS}
+    origins = {
+        "control": {"kind": "unchanged", "model_revision": config["revisions"]["model_revision"]}
+    }
+    for method, directory in exports.items():
+        provenance, sha = standalone_integrity(directory, config["revisions"])
+        expected = winners["methods"][method]["winner"]
+        if (
+            provenance["candidate"] != expected
+            or provenance["source"]["method"] != method
+            or provenance["source"]["winner_manifest_sha256"] != digest(winners)
+        ):
+            raise ValueError(f"Export does not match verified winner {expected}: {directory}")
+        origins[f"{method}-merged"] = {**provenance["source"], "export_sha256": sha}
+    for name in TRANSFORMERS_RUNS:
+        identity, _ = checked_ordering_run(source, name, rows, plan, config)
+        if "-merged-" in name:
+            label = name.split("-transformers-", 1)[0]
+            if (
+                identity["git_commit"] != config["phase4"]["verified_transformers_merge_revision"]
+                or identity["source"] != origins[label]
+            ):
+                raise ValueError(f"Expected the corrected Transformers export evaluation: {name}")
+    references = {}
+    for label in MODELS:
+        greedy, _ = checked_ordering_run(source, vllm_run(label, "greedy"), rows, plan, config)
+        ref, _ = checked_ordering_run(
+            source, vllm_run(label, "name-first"), rows, plan, config, expected_order="name-first"
+        )
+        if ref["source"] != origins[label] or ref["environment"]["package_freeze"] != freeze:
+            raise ValueError(
+                f"Archived source or current serving package freeze differs for {label}"
+            )
+        assert_ordering_pair(greedy, ref, config, within_model=True)
+        references[label] = ref
+    for label in MODELS[1:]:
+        assert_ordering_pair(references["control"], references[label], config, within_model=False)
+    restore_results(source, root)
+
+    for label in MODELS:
+        name = vllm_run(label, "arguments-first")
+        manifest = root / "evaluation" / name / "manifest.json"
+        if not manifest.is_file() or read_json(manifest)["status"] != "PASS":
+            command = [
+                sys.executable,
+                "-m",
+                "scripts.phase4",
+                "--root",
+                str(root),
+                "evaluate",
+                "--validation",
+                str(project_path(args.validation)),
+                "--backend",
+                "vllm",
+                "--mode",
+                "constrained",
+                "--schema-order",
+                "arguments-first",
+            ]
+            if label == "control":
+                command += ["--role", "control"]
+            else:
+                method = label.removesuffix("-merged")
+                command += ["--role", "merged", "--method", method, "--model", str(exports[method])]
+            print(f"Running or resuming {name}", flush=True)
+            subprocess.run(command, check=True)
+        identity, predictions = checked_ordering_run(
+            root, name, rows, plan, config, expected_order="arguments-first"
+        )
+        assert_ordering_pair(references[label], identity, config, within_model=True)
+        n = len(predictions)
+        exact = sum(row["exact_call_correct"] for row in predictions)
+        print(f"Verified {name}: {n} predictions, {exact / n:.1%} exact-call", flush=True)
+    args.baseline = str(baseline)
+    report = comparison(args, root, rows, plan, config)
+    ablation_names = {name for name, *_ in ablation_pairs()}
+    blocked = {key: report["pending"][key] for key in ablation_names & report["pending"].keys()}
+    write_json(root / "comparison.json", report)
+    write_schema_definitions(root)
+    evidence_export(root, root / "evidence", exports)
+    print(root / "comparison.json")
+    for path in sorted((root / "evidence").glob("*/*.zip")):
+        print(path)
+    if blocked:
+        raise ValueError(f"Ordering comparisons incomplete: {blocked}")
+
+
+def write_schema_definitions(root):
+    write_json(
+        root / "schema-orders.json",
+        {
+            order: {**schema_identity(order), "serialization": schema_serialization(order)}
+            for order in SCHEMA_ORDERS
+        },
+    )
 
 
 def main():
@@ -616,15 +882,29 @@ def main():
                 required=True,
             )
             command.add_argument("--mode", choices=("greedy", "constrained"), default="greedy")
+            command.add_argument("--schema-order", choices=SCHEMA_ORDERS)
             command.add_argument(
                 "--backend", choices=("transformers", "vllm"), default="transformers"
             )
         if stage == "compare":
             command.add_argument("--baseline")
-    stages.add_parser("evidence").add_argument("--output")
+    compact = stages.add_parser("evidence")
+    compact.add_argument("--output")
+    continuation = stages.add_parser("continue-ordering")
+    continuation.add_argument("--source", required=True)
+    continuation.add_argument("--baseline-root", required=True)
+    continuation.add_argument("--validation", required=True)
+    for command in (compact, continuation):
+        for method in METHODS:
+            command.add_argument(f"--{method}-export", required=command is continuation)
     restore = stages.add_parser("restore")
     restore.add_argument("--source", required=True)
     args = parser.parse_args()
+    if args.stage == "evaluate":
+        try:
+            evaluation_name(args.role, args.backend, args.mode, args.schema_order)
+        except ValueError as error:
+            parser.error(str(error))
     root = project_path(args.root)
     root.mkdir(parents=True, exist_ok=True)
     config = phase4_config()
@@ -644,7 +924,18 @@ def main():
         elif args.stage == "restore":
             restore_results(project_path(args.source), root)
         elif args.stage == "evidence":
-            evidence_export(root, project_path(args.output) if args.output else root / "evidence")
+            write_schema_definitions(root)
+            evidence_export(
+                root,
+                project_path(args.output) if args.output else root / "evidence",
+                {
+                    method: project_path(path)
+                    for method in METHODS
+                    if (path := getattr(args, f"{method}_export"))
+                },
+            )
+        elif args.stage == "continue-ordering":
+            continue_ordering(args, root, config)
         else:
             rows, plan = prepare_inputs(args, config)
             args.all_rows = rows
@@ -698,7 +989,14 @@ def main():
     except Pending as error:
         print(f"PENDING {error}", file=sys.stderr)
         return 3
-    except (OSError, ValueError, RuntimeError, KeyError, BadZipFile) as error:
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        KeyError,
+        BadZipFile,
+        subprocess.CalledProcessError,
+    ) as error:
         print(f"FAIL {error}", file=sys.stderr)
         return 1
     return 0

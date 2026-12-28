@@ -1,6 +1,10 @@
 protocol: phase4-v1
 training_revision: 8c30536d42c1aa9947f55d4a3fadad7f287746a8
 baseline_revision: 035b1dc2f1bd281739c6f23e990fe10f11d17dc0
+verified_transformers_merge_revision: 6af870ed8dbaf64cb49e9de7afdde264b3368fa2
+legacy_ordering_revisions:
+  - 6af870ed8dbaf64cb49e9de7afdde264b3368fa2
+  - b297b909fe5f03a184c212c3c8d82cd2ab40f803
 selection_count: 200
 preflight_count: 8
 batch_size: 4

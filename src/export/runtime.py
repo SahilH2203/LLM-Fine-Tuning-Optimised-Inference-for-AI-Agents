@@ -9,7 +9,14 @@ from src.evaluation.baseline import read_json
 from src.evaluation.validation import prepare_prompts
 from src.export.artifacts import ADAPTER_FILES
 from src.repro import Pending, checksum, git_state, inventory, timestamp, write_json
-from src.serving.offline import engine_options, generate_batch, sampling_options, sampling_params
+from src.serving.offline import (
+    engine_options,
+    generate_batch,
+    sampling_options,
+    sampling_params,
+    schema_identity,
+    schema_serialization,
+)
 from src.training.model import load_model, single_gpu, tokenizer_for
 
 NATIVE_PINS = {
@@ -427,7 +434,9 @@ def reload_model(directory, torch, provenance):
     return model.eval()
 
 
-def make_vllm_generator(model_path, tokenizer, config, mode, torch, stop_ids=None):
+def make_vllm_generator(
+    model_path, tokenizer, config, mode, torch, stop_ids=None, *, schema_order="name-first"
+):
     from vllm import LLM
 
     from src.serving.offline import check_xgrammar
@@ -450,9 +459,16 @@ def make_vllm_generator(model_path, tokenizer, config, mode, torch, stop_ids=Non
         or resolved.model_config.quantization is not None
     ):
         raise RuntimeError("vLLM resolved an unexpected backend or quantization")
-    if mode == "constrained":
-        check_xgrammar(tokenizer, resolved.model_config.hf_config.vocab_size)
-    params = sampling_params(settings, backend if mode == "constrained" else None)
+    constrained = mode == "constrained"
+    if constrained:
+        check_xgrammar(
+            tokenizer, resolved.model_config.hf_config.vocab_size, schema_order, verify_order=True
+        )
+    params = sampling_params(
+        settings,
+        backend if constrained else None,
+        schema_json=schema_serialization(schema_order) if constrained else None,
+    )
 
     def infer(prompts):
         rows, duration = generate_batch(engine, prompts, params)
@@ -466,6 +482,7 @@ def make_vllm_generator(model_path, tokenizer, config, mode, torch, stop_ids=Non
             "options": options,
             "structured_backend": backend if mode == "constrained" else None,
             "xgrammar_version": version("xgrammar"),
+            **({"schema": schema_identity(schema_order)} if constrained else {}),
         },
     )
 

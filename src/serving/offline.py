@@ -1,7 +1,35 @@
 import json
+from copy import deepcopy
+from hashlib import sha256
 from time import perf_counter
 
 from src.evaluation.scoring import ENVELOPE_SCHEMA
+from src.repro import canonical
+
+SCHEMA_ORDERS = ("name-first", "arguments-first")
+
+
+def envelope_schema(order="name-first"):
+    if order not in SCHEMA_ORDERS:
+        raise ValueError(f"Unknown schema order: {order}")
+    schema = deepcopy(ENVELOPE_SCHEMA)
+    if order == "arguments-first":
+        properties = schema["properties"]["calls"]["items"]["properties"]
+        properties["name"] = properties.pop("name")
+    return schema
+
+
+def schema_serialization(order="name-first"):
+    return json.dumps(envelope_schema(order), sort_keys=False)
+
+
+def schema_identity(order="name-first"):
+    return {
+        "order": order,
+        "serialization_sha256": sha256(schema_serialization(order).encode("utf-8")).hexdigest(),
+        "semantic_sha256": sha256(canonical(ENVELOPE_SCHEMA).encode("utf-8")).hexdigest(),
+    }
+
 
 ENGINE_KEYS = (
     "dtype",
@@ -56,32 +84,33 @@ def sampling_options(config, tokenizer):
     }
 
 
-def sampling_params(settings, backend=None):
+def sampling_params(settings, backend=None, *, schema_json=None):
     from vllm import SamplingParams
     from vllm.sampling_params import GuidedDecodingParams
 
     options = dict(settings)
     if backend:
         options["guided_decoding"] = GuidedDecodingParams(
-            json=ENVELOPE_SCHEMA,
+            json=ENVELOPE_SCHEMA if schema_json is None else schema_json,
             backend=backend,
             disable_fallback=True,
         )
     return SamplingParams(**options)
 
 
-def check_xgrammar(tokenizer, vocab_size):
+def check_xgrammar(tokenizer, vocab_size, order="name-first", *, verify_order=False):
     import xgrammar
 
     info = xgrammar.TokenizerInfo.from_huggingface(tokenizer, vocab_size=vocab_size)
-    grammar = xgrammar.GrammarCompiler(info).compile_json_schema(
-        json.dumps(ENVELOPE_SCHEMA, sort_keys=False)
-    )
+    grammar = xgrammar.GrammarCompiler(info).compile_json_schema(schema_serialization(order))
+    sample = {"name": "example", "arguments": {"nested": [{"enabled": True}, 2]}}
+    if order == "arguments-first":
+        sample["name"] = sample.pop("name")
     examples = (
         ("empty calls", '{"calls":[]}', True),
         (
             "nested arguments",
-            '{"calls":[{"name":"example","arguments":{"nested":[{"enabled":true},2]}}]}',
+            json.dumps({"calls": [sample]}, separators=(",", ":")),
             True,
         ),
         ("extra envelope field", '{"calls":[],"extra":0}', False),
@@ -91,6 +120,9 @@ def check_xgrammar(tokenizer, vocab_size):
             False,
         ),
     )
+    if verify_order:
+        reverse = dict(reversed(sample.items()))
+        examples += (("reversed call properties", json.dumps({"calls": [reverse]}), False),)
     for case, text, expected in examples:
         matcher = xgrammar.GrammarMatcher(grammar, terminate_without_stop_token=True)
         accepted = matcher.accept_string(text) and matcher.is_terminated()
