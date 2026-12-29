@@ -1,5 +1,6 @@
 import json
 import sys
+from contextlib import ExitStack
 from copy import deepcopy
 from hashlib import sha256
 from types import SimpleNamespace
@@ -9,21 +10,21 @@ import pytest
 
 from scripts.phase4_completion import (
     NATIVE_ARMS,
-    REPLAY_BASE_REVISION,
-    SERVING_ARMS,
-    W4_REPLAY_FILES,
+    NATIVE_PREFLIGHT_REVISIONS,
+    W4_ARMS,
     check_checkout,
     preflight,
     preflight_path,
     probe_matches_identity,
     replay_probe_batches,
     reviewed_preflight,
-    w4_replay_source_sha256,
 )
 from src.data.dedup import digest
 from src.evaluation.completion import (
+    LEGACY_W4_REFERENCES,
     NATIVE_CONSTRAINT,
     ORDER,
+    check_serving_reference,
     native_pair,
     overlay_lines,
     serving_pair,
@@ -31,14 +32,16 @@ from src.evaluation.completion import (
 from src.evaluation.scoring import score_prediction
 from src.evaluation.selection import phase4_config
 from src.export.completion import archive_reference, restore_completion
-from src.export.runtime import make_transformers_generator, reset_vllm_prefix_cache
+from src.export.runtime import make_transformers_generator, make_vllm_generator
 from src.repro import Pending, checksum, write_json
 from src.serving.offline import engine_options, schema_identity
 from src.serving.quantized import (
     BNB_FORMAT,
     BNB_OPTIONS,
+    NO_PREFIX_CACHE,
     RUNTIME_STATISTICS,
     WORKER_EVIDENCE,
+    WORKER_MEMORY,
     Phase4WorkerEvidence,
 )
 
@@ -93,7 +96,7 @@ def test_native_pair_accepts_only_the_documented_dependency_overlay():
             native_pair(base, changed, overlay)
 
 
-def test_w4_pair_checks_export_backend_and_engine():
+def test_w4_requires_a_separate_prefix_cache_disabled_wfp_control():
     config = phase4_config()
     left = {
         "backend": "vllm",
@@ -113,15 +116,26 @@ def test_w4_pair_checks_export_backend_and_engine():
             "engine_class": "vllm.v1.engine.llm_engine",
         },
     }
+    archived = deepcopy(left)
+    left["environment"]["options"].update(WORKER_EVIDENCE | NO_PREFIX_CACHE)
+    left["environment"].update(resolved_cache=NO_PREFIX_CACHE, memory_measurement=WORKER_MEMORY)
     right = deepcopy(left)
     right["representation"] = "standalone-bnb-nf4"
-    right["environment"]["options"].update(BNB_OPTIONS | WORKER_EVIDENCE)
+    right["environment"]["options"].update(BNB_OPTIONS)
     right["environment"]["quantization"] = {
         **BNB_FORMAT,
         "packed_linear_layers": 2,
         "block_sizes": [64],
         "runtime_statistics": RUNTIME_STATISTICS,
     }
+    check_serving_reference(archived, right, config, quantized=True)
+    check_serving_reference(archived, left, config, quantized=False)
+    with pytest.raises(ValueError, match="prefix caching off"):
+        serving_pair(archived, right, config)
+    bad_cache = deepcopy(right)
+    bad_cache["environment"]["resolved_cache"] = {"enable_prefix_caching": True}
+    with pytest.raises(ValueError, match="prefix caching off"):
+        serving_pair(left, bad_cache, config)
     serving_pair(left, right, config)
     alternate = deepcopy(right)
     alternate["environment"]["engine_class"] = "vllm.engine.llm_engine"
@@ -203,15 +217,39 @@ def test_resume_requires_matching_receipt_and_payload(tmp_path):
         restore_completion(archive, root)
 
 
+def test_resume_keeps_old_and_cache_disabled_serving_evidence(tmp_path):
+    root = tmp_path / "work"
+    root.mkdir()
+    receipt = {"plan": "original"}
+    write_json(root / "recovery.json", receipt)
+    archive = tmp_path / "resume.zip"
+    legacy_arm = next(iter(LEGACY_W4_REFERENCES))
+    reports = {
+        f"preflight/{legacy_arm}/preflight-cache-replay-v1.json": b"historical",
+        preflight_path(root, W4_ARMS[0]).relative_to(root).as_posix(): b"new",
+    }
+    with ZipFile(archive, "w") as payload:
+        payload.writestr("recovery.json", json.dumps(receipt))
+        payload.writestr(
+            "results-checksums.json",
+            json.dumps({path: sha256(contents).hexdigest() for path, contents in reports.items()}),
+        )
+        for path, contents in reports.items():
+            payload.writestr(path, contents)
+    restore_completion(archive, root)
+    for path, contents in reports.items():
+        assert (root / path).read_bytes() == contents
+
+
 def test_severe_w4_probe_requires_explicit_review(tmp_path):
     config = phase4_config()
     config["phase4"]["completion"]["serving_probe_count"] = 4
-    args = SimpleNamespace(arm="w4-vllm-greedy", review_sha256=None, accept_degradation=False)
+    args = SimpleNamespace(arm=W4_ARMS[1], review_sha256=None, accept_degradation=False)
     identity = {
-        "git_commit": REPLAY_BASE_REVISION,
+        "git_commit": "published-fix",
         "mode": "greedy",
         "settings": {"batch_size": 4},
-        "environment": {},
+        "environment": {"resolved_cache": NO_PREFIX_CACHE},
     }
     target = [{"name": "example", "arguments": {}}]
     rows = [
@@ -243,7 +281,9 @@ def test_severe_w4_probe_requires_explicit_review(tmp_path):
         {**good, "example_id": r["example_id"], **score_prediction(good, target, tools)}
         for r in rows
     ]
-    legacy = tmp_path / "preflight" / args.arm / "preflight.json"
+    legacy = (
+        tmp_path / "preflight" / tuple(LEGACY_W4_REFERENCES)[1] / "preflight-cache-replay-v1.json"
+    )
     legacy.parent.mkdir(parents=True)
     legacy.write_bytes(b'{"status":"PASS"}\n')
     args.review_sha256 = checksum(legacy)
@@ -253,7 +293,6 @@ def test_severe_w4_probe_requires_explicit_review(tmp_path):
     def infer(batch):
         return [broken] * len(batch), 1, 16
 
-    infer.reset_prefix_cache = lambda: None
     preflight(
         args,
         tmp_path,
@@ -266,7 +305,11 @@ def test_severe_w4_probe_requires_explicit_review(tmp_path):
         2,
     )
     assert legacy.read_bytes() == b'{"status":"PASS"}\n'
-    args.review_sha256 = checksum(preflight_path(tmp_path, args.arm))
+    path = preflight_path(tmp_path, args.arm)
+    result = json.loads(path.read_text(encoding="utf-8"))
+    assert result["replay"]["output_sha256"][0] == result["replay"]["output_sha256"][1]
+    assert result["quality_reference"]["matched"] is False
+    args.review_sha256 = checksum(path)
     with pytest.raises(Pending, match="degraded"):
         reviewed_preflight(tmp_path, args, identity)
     args.accept_degradation = True
@@ -276,99 +319,118 @@ def test_severe_w4_probe_requires_explicit_review(tmp_path):
     changed["replay"]["source_sha256"] = "different"
     write_json(path, changed)
     args.review_sha256 = checksum(path)
-    with pytest.raises(Pending, match="current ordered prefix-cache replay"):
+    with pytest.raises(Pending, match="prefix caching disabled"):
         reviewed_preflight(tmp_path, args, identity)
 
 
-def test_w4_probe_replays_all_batches_with_the_same_initial_cache_and_history():
-    events, history = [], [100]
+def test_w4_probe_replays_all_batches_twice_and_hashes_complete_outputs():
+    events = []
     batches = [list(range(begin, begin + 4)) for begin in range(0, 32, 4)]
-
-    def reset():
-        events.append("reset")
-        history.clear()
 
     def infer(batch):
         events.append(batch)
-        history.extend(batch)
-        # Outputs depend on the cache history, just as in the Kaggle diagnostic.
         return (
-            [{"generated_token_ids": [sum(history)], "raw_text": str(row)} for row in batch],
+            [{"generated_token_ids": [row], "raw_text": str(row)} for row in batch],
             1,
             2,
         )
 
-    infer.reset_prefix_cache = reset
-    first, *_ = infer(batches[0])
-    repeated, *_ = infer(batches[0])
-    assert first != repeated
-    events.clear()
-    outputs = list(replay_probe_batches(batches, infer, native=False))
+    evidence = {}
+    outputs = list(replay_probe_batches(batches, infer, native=False, evidence=evidence))
     assert len(outputs) == 8
-    assert events == ["reset", *batches, "reset", *batches]
+    assert events == [*batches, *batches]
+    assert (
+        evidence["output_sha256"] == [digest([row for batch, *_ in outputs for row in batch])] * 2
+    )
 
 
 @pytest.mark.parametrize("changed", [{"generated_token_ids": [2]}, {"raw_text": "changed"}])
-def test_w4_probe_rejects_token_and_output_changes_after_equal_resets(changed):
+def test_w4_probe_rejects_token_and_output_changes_with_cache_disabled(changed):
     first = {"generated_token_ids": [1], "raw_text": "same"}
     responses = iter(([first], [{**first, **changed}]))
 
     def infer(batch):
         return next(responses), 1, 2
 
-    infer.reset_prefix_cache = lambda: None
     with pytest.raises(RuntimeError, match="changed generated tokens or outputs in batch 1"):
         list(replay_probe_batches([[0]], infer, native=False))
 
 
-def test_vllm_reset_requires_no_pending_requests_and_rejects_reset_failure():
-    calls = []
-    core = SimpleNamespace(has_unfinished_requests=lambda: True)
-    engine = SimpleNamespace(llm_engine=core, reset_prefix_cache=lambda: calls.append("reset"))
-    with pytest.raises(RuntimeError, match="unfinished requests"):
-        reset_vllm_prefix_cache(engine)
-    assert not calls
-    core.has_unfinished_requests = lambda: False
-    reset_vllm_prefix_cache(engine)
-    assert calls == ["reset"]
-    engine.reset_prefix_cache = lambda: False
-    with pytest.raises(RuntimeError, match="rejected"):
-        reset_vllm_prefix_cache(engine)
+@pytest.mark.parametrize("quantized", [True, False])
+@pytest.mark.parametrize("resolved_prefix_cache", [True, False])
+def test_vllm_disables_cache_and_shuts_down_even_when_verification_fails(
+    monkeypatch, quantized, resolved_prefix_cache
+):
+    options_log, shutdowns = [], []
+    config = phase4_config()
+    resolved = SimpleNamespace(
+        decoding_config=SimpleNamespace(backend="xgrammar"),
+        model_config=SimpleNamespace(quantization="bitsandbytes" if quantized else None),
+        cache_config=SimpleNamespace(enable_prefix_caching=resolved_prefix_cache),
+    )
+
+    def llm(**options):
+        options_log.append(options)
+        return SimpleNamespace(
+            llm_engine=SimpleNamespace(
+                vllm_config=resolved,
+                engine_core=SimpleNamespace(shutdown=lambda: shutdowns.append(True)),
+            )
+        )
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=llm))
+    monkeypatch.setattr("src.export.runtime.version", lambda _: "0.1.23")
+    monkeypatch.setattr("src.export.runtime.sampling_params", lambda *a, **k: {})
+    monkeypatch.setattr(
+        "src.serving.quantized.inspect_engine", lambda *a: {"quantization": BNB_FORMAT}
+    )
+    tokenizer = SimpleNamespace(eos_token_id=151645)
+
+    def launch(stack):
+        return make_vllm_generator(
+            "private-export",
+            tokenizer,
+            config,
+            "greedy",
+            None,
+            [151643, 151645],
+            quantized=quantized,
+            disable_prefix_cache=not quantized,
+            stack=stack,
+        )
+
+    if resolved_prefix_cache:
+        with pytest.raises(RuntimeError, match="enable_prefix_caching=False"), ExitStack() as stack:
+            launch(stack)
+    else:
+        with ExitStack() as stack:
+            _, _, environment = launch(stack)
+            assert environment["resolved_cache"] == NO_PREFIX_CACHE
+            assert environment["options"]["enable_prefix_caching"] is False
+            assert not shutdowns
+    assert options_log[0]["enable_prefix_caching"] is False
+    assert shutdowns == [True]
 
 
 def test_revision_compatibility_preserves_only_the_named_prior_probes():
-    saved = {"git_commit": REPLAY_BASE_REVISION, "settings": {"batch_size": 4}}
-    current = {**saved, "git_commit": "new"}
-    for arm in NATIVE_ARMS:
-        assert probe_matches_identity({"arm": arm, "identity": saved}, current)
-    w4 = {"arm": SERVING_ARMS[0], "identity": saved, "replay": {"checkout_dirty": True}}
-    assert probe_matches_identity(w4, current)
-    assert not probe_matches_identity(w4, {**current, "settings": {"batch_size": 8}})
-    assert not probe_matches_identity({**w4, "replay": {}}, current)
-    assert not probe_matches_identity(
-        {**w4, "identity": {**saved, "git_commit": "foreign"}}, current
-    )
+    current = {"git_commit": "published-fix", "settings": {"batch_size": 4}}
+    assert "9f1c7de00724d6951c9e28f37757b73ed3077973" in NATIVE_PREFLIGHT_REVISIONS
+    for revision in NATIVE_PREFLIGHT_REVISIONS:
+        saved = {**current, "git_commit": revision}
+        for arm in NATIVE_ARMS:
+            native_probe = {"arm": arm, "identity": saved}
+            assert probe_matches_identity(native_probe, current)
+            assert not probe_matches_identity(
+                native_probe, {**current, "settings": {"batch_size": 8}}
+            )
+        assert not probe_matches_identity({"arm": W4_ARMS[0], "identity": saved}, current)
 
 
-def test_kaggle_hotfix_allows_only_the_exact_w4_preflight_checkout():
-    args = SimpleNamespace(
-        stage="preflight", arm=SERVING_ARMS[0], w4_replay_source_sha256=w4_replay_source_sha256()
-    )
-    state = {
-        "commit": REPLAY_BASE_REVISION,
-        "dirty": True,
-        "status": [f" M {name}" for name in W4_REPLAY_FILES],
-    }
-    check_checkout(args, state)
-    for overrides in (
-        {"stage": "run"},
-        {"arm": NATIVE_ARMS[0]},
-        {"w4_replay_source_sha256": "different"},
-    ):
-        with pytest.raises(Pending, match="clean published revision"):
-            check_checkout(SimpleNamespace(**(vars(args) | overrides)), state)
+def test_serving_cache_fix_requires_a_clean_published_checkout():
+    state = {"commit": "published-fix", "dirty": False}
+    check_checkout(state)
     with pytest.raises(Pending, match="clean published revision"):
-        check_checkout(args, {**state, "status": [*state["status"], " M src/serving/offline.py"]})
+        check_checkout({**state, "dirty": True})
 
 
 def test_generator_uses_fresh_processor_and_ignores_post_eos_padding(monkeypatch):

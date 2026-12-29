@@ -459,20 +459,24 @@ def make_vllm_generator(
     *,
     schema_order="name-first",
     quantized=False,
+    disable_prefix_cache=False,
+    stack=None,
 ):
     from vllm import LLM
 
     from src.serving.offline import check_xgrammar
+    from src.serving.quantized import NO_PREFIX_CACHE, WORKER_EVIDENCE, WORKER_MEMORY
 
     backend = config["structured_backend"]
     settings = generation_settings(config, tokenizer, stop_ids)
     if quantized and model_path is None:
         raise ValueError("Completion quantization requires a verified local FP16 export")
+    disable_prefix_cache = disable_prefix_cache or quantized
     options = engine_options(config, backend=backend, quantized=quantized)
-    if quantized:
-        from src.serving.quantized import WORKER_EVIDENCE
-
-        options.update(WORKER_EVIDENCE)
+    if disable_prefix_cache:
+        if stack is None:
+            raise ValueError("Prefix-cache-disabled evaluation requires a shutdown scope")
+        options.update(WORKER_EVIDENCE | NO_PREFIX_CACHE)
     revision = None if model_path else config["revisions"]["model_revision"]
     engine = LLM(
         model=str(model_path or config["data"]["model"]),
@@ -482,7 +486,18 @@ def make_vllm_generator(
         seed=config["seed"],
         **options,
     )
+    if disable_prefix_cache:
+        stack.callback(shutdown_vllm, engine.llm_engine)
     resolved = engine.llm_engine.vllm_config
+    cache_evidence = {}
+    if disable_prefix_cache:
+        enabled = resolved.cache_config.enable_prefix_caching
+        if enabled is not False:
+            raise RuntimeError("vLLM did not resolve enable_prefix_caching=False")
+        cache_evidence = {
+            "resolved_cache": {"enable_prefix_caching": enabled},
+            "memory_measurement": WORKER_MEMORY,
+        }
     if resolved.decoding_config.backend != backend or resolved.model_config.quantization != (
         "bitsandbytes" if quantized else None
     ):
@@ -504,16 +519,13 @@ def make_vllm_generator(
     )
 
     def infer(prompts):
-        rows, duration = generate_batch(engine, prompts, params, record_tokens=quantized)
+        rows, duration = generate_batch(engine, prompts, params, record_tokens=disable_prefix_cache)
         peak = (
             engine.collective_rpc("phase4_peak_allocated")[0]
-            if quantized
+            if disable_prefix_cache
             else torch.cuda.max_memory_allocated()
         )
         return rows, duration, peak
-
-    if quantized:
-        infer.reset_prefix_cache = lambda: reset_vllm_prefix_cache(engine)
 
     return (
         infer,
@@ -523,18 +535,17 @@ def make_vllm_generator(
             "options": options,
             "structured_backend": backend if mode == "constrained" else None,
             "xgrammar_version": version("xgrammar"),
+            **cache_evidence,
             **quantization,
             **({"schema": schema_identity(schema_order)} if constrained else {}),
         },
     )
 
 
-def reset_vllm_prefix_cache(engine):
-    if engine.llm_engine.has_unfinished_requests():
-        raise RuntimeError("Cannot reset the W-4 prefix cache with unfinished requests")
-    # vLLM 0.10.2 V1 acknowledges the synchronous reset but returns None.
-    if engine.reset_prefix_cache() is False:
-        raise RuntimeError("vLLM rejected the W-4 prefix-cache reset")
+def shutdown_vllm(llm_engine):
+    core = getattr(llm_engine, "engine_core", None)
+    owner = core if core is not None else llm_engine.model_executor
+    owner.shutdown()
 
 
 def release(torch):

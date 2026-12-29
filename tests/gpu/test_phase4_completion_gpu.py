@@ -5,11 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from scripts.phase4_completion import LABELS, W4_REPLAY_PROTOCOL, preflight_path
+from scripts.phase4_completion import LABELS, SERVING_REPLAY_PROTOCOL, preflight_path
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("arm", ["native-lora", "native-qlora", "w4-constrained", "w4-greedy"])
+@pytest.mark.parametrize("arm", tuple(LABELS))
 def test_completion_validation_preflight(arm):
     profile = "NATIVE" if arm.startswith("native") else "SERVING"
     interpreter = os.getenv(f"PHASE4_COMPLETION_{profile}_PYTHON")
@@ -47,9 +47,13 @@ def test_completion_validation_preflight(arm):
         assert report["status"] == "PASS" and report["native_batch_matches_singles"]
     else:
         assert report["status"] in {"PASS", "REVIEW_REQUIRED"}
-        assert report["identity"]["environment"]["quantization"]["packed_linear_layers"] > 0
-        assert report["replay"]["protocol"] == W4_REPLAY_PROTOCOL
-        assert report["replay"]["prefix_cache_resets"] == 2
+        environment = report["identity"]["environment"]
+        assert environment["options"]["enable_prefix_caching"] is False
+        assert environment["resolved_cache"]["enable_prefix_caching"] is False
+        if arm.startswith("w4"):
+            assert environment["quantization"]["packed_linear_layers"] > 0
+        assert report["replay"]["protocol"] == SERVING_REPLAY_PROTOCOL
+        assert report["replay"]["output_sha256"][0] == report["replay"]["output_sha256"][1]
         assert report["replay"]["ordered_batch_count"] == 8
 
 

@@ -17,11 +17,15 @@ from src.evaluation.baseline import assert_identity, read_json
 from src.evaluation.completion import (
     ARMS,
     GRAMMAR_VERSION,
+    LEGACY_W4_REFERENCES,
+    MATCHED_CONTROLS,
     NATIVE_ARMS,
     NATIVE_CONSTRAINT,
     ORDER,
     PAIR_NAMES,
     SERVING_ARMS,
+    W4_ARMS,
+    check_serving_reference,
     native_environment,
     native_pair,
     serving_pair,
@@ -62,49 +66,52 @@ from src.serving.offline import check_xgrammar
 from src.training.model import tokenizer_for
 
 LABELS = dict(
-    zip(("native-lora", "native-qlora", "w4-constrained", "w4-greedy"), ARMS, strict=True)
+    zip(
+        (
+            "native-lora",
+            "native-qlora",
+            "w4-constrained",
+            "w4-greedy",
+            "wfp-constrained",
+            "wfp-greedy",
+        ),
+        ARMS,
+        strict=True,
+    )
 )
-REPLAY_BASE_REVISION = "f82bf7185dd56ed1b1ab73764f614400db811b16"
-W4_REPLAY_PROTOCOL = "prefix-cache-reset-ordered-passes-v1"
-W4_REPLAY_FILES = ("scripts/phase4_completion.py", "src/export/runtime.py")
+NATIVE_PREFLIGHT_REVISIONS = {
+    "f82bf7185dd56ed1b1ab73764f614400db811b16",
+    "9f1c7de00724d6951c9e28f37757b73ed3077973",
+}
+SERVING_REPLAY_PROTOCOL = "prefix-cache-disabled-ordered-passes-v2"
+SERVING_REPLAY_FILES = (
+    "scripts/phase4_completion.py",
+    "src/evaluation/completion.py",
+    "src/export/runtime.py",
+    "src/serving/quantized.py",
+)
 
 
-def w4_replay_source_sha256():
-    # Compare the same source across a Kaggle worktree and a later clean checkout.
+def serving_replay_source_sha256():
     return digest(
-        {name: project_path(name).read_text(encoding="utf-8") for name in W4_REPLAY_FILES}
+        {name: project_path(name).read_text(encoding="utf-8") for name in SERVING_REPLAY_FILES}
     )
 
 
-def check_checkout(args, revision):
-    if revision["commit"] and revision["dirty"] is False and not sys.flags.optimize:
-        return
-    if (
-        not sys.flags.optimize
-        and args.stage == "preflight"
-        and args.arm in SERVING_ARMS
-        and revision["commit"] == REPLAY_BASE_REVISION
-        and revision["dirty"] is True
-        and sorted(line.lstrip() for line in revision["status"])
-        == [f"M {name}" for name in W4_REPLAY_FILES]
-        and getattr(args, "w4_replay_source_sha256", None) == w4_replay_source_sha256()
-    ):
-        return
-    raise Pending("Use a clean published revision and Python assertions enabled")
+def check_checkout(revision):
+    if not revision["commit"] or revision["dirty"] is not False or sys.flags.optimize:
+        raise Pending("Use a clean published revision and Python assertions enabled")
 
 
 def preflight_path(root, arm):
-    filename = "preflight.json" if arm in NATIVE_ARMS else "preflight-cache-replay-v1.json"
+    filename = "preflight.json" if arm in NATIVE_ARMS else "preflight-cache-disabled-v2.json"
     return root / "preflight" / arm / filename
 
 
 def probe_revision_compatible(probe, revision):
     recorded = probe["identity"]["git_commit"]
-    if probe["arm"] in NATIVE_ARMS:
-        # This change affects W-4 probes only. The prior native probes keep their revision.
-        return recorded in {revision, REPLAY_BASE_REVISION}
     return recorded == revision or (
-        recorded == REPLAY_BASE_REVISION and probe.get("replay", {}).get("checkout_dirty") is True
+        probe["arm"] in NATIVE_ARMS and recorded in NATIVE_PREFLIGHT_REVISIONS
     )
 
 
@@ -139,11 +146,11 @@ def verified_reference(root, arm, rows, plan, config):
     return identity, predictions
 
 
-def verify_pair(reference, identity, arm, receipt, config):
+def verify_reference_identity(reference, identity, arm, receipt, config):
     if arm in NATIVE_ARMS:
         native_pair(reference, identity, receipt["native_overlay"])
     else:
-        serving_pair(reference, identity, config)
+        check_serving_reference(reference, identity, config, quantized=arm in W4_ARMS)
 
 
 def native_generator(args, stack, root, config, rows, reference, torch, context, receipt):
@@ -184,7 +191,7 @@ def generator(args, root, rows, plan, config, reference, receipt, selection, sta
     native = args.arm in NATIVE_ARMS
     backend = "transformers" if native else "vllm"
     revision = git_state()
-    check_checkout(args, revision)
+    check_checkout(revision)
     torch, context = setup_gpu(config, root / "hardware" / args.arm, backend)
     started = perf_counter()
     if native:
@@ -205,8 +212,10 @@ def generator(args, root, rows, plan, config, reference, receipt, selection, sta
         if not args.models:
             raise ValueError("Attach the original FP16 model exports with --models")
         if any(reference["environment"].get(k) != v for k, v in context.items()):
-            raise Pending("W-4 requires the audited W-FP serving environment and T4 GPU profile")
-        mode, representation = reference["mode"], "standalone-bnb-nf4"
+            raise Pending("Use the audited W-FP serving environment and T4 GPU profile")
+        quantized = args.arm in W4_ARMS
+        mode = reference["mode"]
+        representation = "standalone-bnb-nf4" if quantized else "standalone-fp16"
         directory, provenance = selected_model(args.models, root, config, selection)
         tokenizer = local_tokenizer(directory, config, rows, provenance)
         prompts = prepare_prompts(rows, tokenizer, config, verify_training_prefix=True)
@@ -218,7 +227,9 @@ def generator(args, root, rows, plan, config, reference, receipt, selection, sta
             torch,
             provenance["stop_token_ids"],
             schema_order=ORDER,
-            quantized=True,
+            quantized=quantized,
+            disable_prefix_cache=True,
+            stack=stack,
         )
         context.update(runtime)
     identity = make_identity(
@@ -233,7 +244,7 @@ def generator(args, root, rows, plan, config, reference, receipt, selection, sta
         reference["source"],
         settings,
     )
-    verify_pair(reference, identity, args.arm, receipt, config)
+    verify_reference_identity(reference, identity, args.arm, receipt, config)
     return identity, prompts, infer, perf_counter() - started
 
 
@@ -249,17 +260,17 @@ def validate_outputs(predictions, *, constrained, require_observed_order=False):
     return diagnostics
 
 
-def replay_probe_batches(batches, infer, *, native):
+def replay_probe_batches(batches, infer, *, native, evidence=None):
     if native:
         passes = ((infer(batch), infer(batch)) for batch in batches)
     else:
-        reset = getattr(infer, "reset_prefix_cache", None)
-        if not callable(reset):
-            raise RuntimeError("W-4 replay requires a prefix-cache reset before each probe pass")
-        reset()
         first_pass = [infer(batch) for batch in batches]
-        reset()
         second_pass = [infer(batch) for batch in batches]
+        if evidence is not None:
+            evidence["output_sha256"] = [
+                digest([row for outputs, _, _ in probe_pass for row in outputs])
+                for probe_pass in (first_pass, second_pass)
+            ]
         passes = zip(first_pass, second_pass, strict=True)
     for index, ((predicted, seconds, allocation), (replay, _, replay_peak)) in enumerate(passes):
         if predicted != replay:
@@ -267,7 +278,7 @@ def replay_probe_batches(batches, infer, *, native):
                 f"Deterministic preflight replay changed generated tokens or outputs in batch {index + 1}"
             )
         if not native and any("generated_token_ids" not in row for row in predicted):
-            raise RuntimeError("W-4 replay requires generated token IDs for every output")
+            raise RuntimeError("Serving replay requires generated token IDs for every output")
         yield predicted, seconds, max(allocation, replay_peak)
 
 
@@ -288,8 +299,9 @@ def preflight(
         verify_batch(infer, tokens[:size])
     batches = [tokens[offset : offset + size] for offset in range(0, len(sample), size)]
     scored, elapsed, peak = [], 0, 0
+    replay_evidence = {}
     for index, (predicted, seconds, allocation) in enumerate(
-        replay_probe_batches(batches, infer, native=native)
+        replay_probe_batches(batches, infer, native=native, evidence=replay_evidence)
     ):
         offset = index * size
         elapsed += seconds
@@ -334,11 +346,17 @@ def preflight(
     }
     if not native:
         result["replay"] = {
-            "protocol": W4_REPLAY_PROTOCOL,
-            "prefix_cache_resets": 2,
+            "protocol": SERVING_REPLAY_PROTOCOL,
+            "resolved_cache": identity["environment"]["resolved_cache"],
             "ordered_batch_count": len(batches),
-            "source_sha256": w4_replay_source_sha256(),
-            "checkout_dirty": git_state()["dirty"],
+            "source_sha256": serving_replay_source_sha256(),
+            **replay_evidence,
+        }
+        result["quality_reference"] = {
+            "run": ARMS[args.arm],
+            "prefix_caching": "archived vLLM V1 default enabled",
+            "purpose": "quality screening across different cache settings",
+            "matched": False,
         }
     path = preflight_path(root, args.arm)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -361,9 +379,11 @@ def reviewed_preflight(root, args, identity=None):
     ):
         raise ValueError("Preflight used a different full-run identity")
     if args.arm in SERVING_ARMS:
-        check_w4_probe_source(probe)
+        check_serving_probe_source(probe)
     if probe["status"] == "REVIEW_REQUIRED" and not args.accept_degradation:
-        raise Pending("W-4 degraded on the probe. Inspect the paired evidence before accepting it")
+        raise Pending(
+            "The serving probe degraded. Inspect its quality screening before accepting it"
+        )
     if probe["status"] not in {"PASS", "REVIEW_REQUIRED"}:
         raise Pending("The compatibility probe did not pass")
     return {
@@ -373,15 +393,18 @@ def reviewed_preflight(root, args, identity=None):
     }
 
 
-def check_w4_probe_source(probe):
+def check_serving_probe_source(probe):
     replay = probe.get("replay", {})
+    hashes = replay.get("output_sha256", [])
     if (
         probe.get("deterministic_replay") is not True
-        or replay.get("protocol") != W4_REPLAY_PROTOCOL
-        or replay.get("prefix_cache_resets") != 2
-        or replay.get("source_sha256") != w4_replay_source_sha256()
+        or replay.get("protocol") != SERVING_REPLAY_PROTOCOL
+        or replay.get("resolved_cache", {}).get("enable_prefix_caching") is not False
+        or len(hashes) != 2
+        or hashes[0] != hashes[1]
+        or replay.get("source_sha256") != serving_replay_source_sha256()
     ):
-        raise Pending("Run the W-4 probe with the current ordered prefix-cache replay code")
+        raise Pending("Run the current ordered serving probe with prefix caching disabled")
 
 
 def completed(root, arm, rows, plan, config, receipt, reference):
@@ -390,16 +413,11 @@ def completed(root, arm, rows, plan, config, receipt, reference):
     if not manifest.is_file() or read_json(manifest)["status"] != "PASS":
         return None
     identity = read_json(directory / "identity.json")
-    verify_pair(reference, identity, arm, receipt, config)
+    verify_reference_identity(reference, identity, arm, receipt, config)
     manifest_record = verify_run(directory, identity)
     predictions, metrics = score_run(directory, identity, rows)
     review = read_json(directory / "review.json")
     probe = preflight_path(root, arm)
-    if arm in SERVING_ARMS and (
-        not probe.is_file() or checksum(probe) != review["preflight_sha256"]
-    ):
-        # Historical completed runs keep the original probe they actually reviewed.
-        probe = probe.with_name("preflight.json")
     preflight_record = read_json(probe)
     if (
         digest(plan) != identity["plan_sha256"]
@@ -430,9 +448,9 @@ def execute(args, root, rows, plan, config, receipt, selection):
         saved = read_json(probe)
         if saved["arm"] != args.arm:
             raise ValueError("Saved preflight belongs to a different evaluation arm")
-        verify_pair(reference, saved["identity"], args.arm, receipt, config)
+        verify_reference_identity(reference, saved["identity"], args.arm, receipt, config)
         if args.arm in SERVING_ARMS:
-            check_w4_probe_source(saved)
+            check_serving_probe_source(saved)
         if not probe_revision_compatible(saved, git_state()["commit"]):
             raise Pending("Use the original completion revision to resume this preflight")
         print(f"{saved['status']} {args.arm}. Review SHA-256 {checksum(probe)}")
@@ -506,7 +524,8 @@ def report(root, rows, plan, config, receipt):
             probes[arm] = {"sha256": checksum(probe), "status": read_json(probe)["status"]}
         record = completed(root, arm, rows, plan, config, receipt, ref)
         if not record:
-            pending[PAIR_NAMES[arm]] = "Requires a verified full validation run"
+            if arm in NATIVE_ARMS:
+                pending[PAIR_NAMES[arm]] = "Requires a verified full validation run"
             continue
         identity, outputs, metrics, diagnostics = runs[arm] = record
         result["runs"][arm] = {
@@ -520,18 +539,32 @@ def report(root, rows, plan, config, receipt):
             else identity["environment"].get("schema"),
         }
         result["ordering_diagnostics"][arm] = diagnostics
+        if arm in NATIVE_ARMS:
+            result["comparisons"][PAIR_NAMES[arm]] = {
+                "left": ARMS[arm],
+                "right": arm,
+                **compare_outputs(predictions, outputs, len(rows)),
+                "interpretation": "Effect of adding arguments-first grammar to the same native adapter.",
+            }
+            result["pending"].pop(arm.removesuffix(f"-{ORDER}"), None)
+    for arm, control in MATCHED_CONTROLS.items():
+        missing = [name for name in (control, arm) if name not in runs]
+        if missing:
+            pending[PAIR_NAMES[arm]] = (
+                "Requires full validation with prefix caching disabled: " + ", ".join(missing)
+            )
+            continue
+        left, right = runs[control], runs[arm]
+        serving_pair(left[0], right[0], config)
         result["comparisons"][PAIR_NAMES[arm]] = {
-            "left": ARMS[arm],
+            "left": control,
             "right": arm,
-            **compare_outputs(predictions, outputs, len(rows)),
+            **compare_outputs(left[1], right[1], len(rows)),
             "interpretation": (
-                "Change in the in-flight bitsandbytes serving path, including its internal dtype."
-                if arm in SERVING_ARMS
-                else "Effect of adding arguments-first grammar to the same native adapter."
+                "Change in the in-flight bitsandbytes serving path with prefix caching disabled "
+                "on both arms, including its internal dtype."
             ),
         }
-        if arm in NATIVE_ARMS:
-            result["pending"].pop(arm.removesuffix(f"-{ORDER}"), None)
     pair_name = "qlora_native_vs_lora_native_arguments_first"
     if all(arm in runs for arm in NATIVE_ARMS):
         left, right = (runs[arm] for arm in NATIVE_ARMS)
@@ -545,14 +578,22 @@ def report(root, rows, plan, config, receipt):
     else:
         pending[pair_name] = "Requires both native constrained evaluations"
     result["pending"].update(pending)
+    required = [*NATIVE_ARMS, W4_ARMS[0], MATCHED_CONTROLS[W4_ARMS[0]]]
     result["completion"] = {
         "preserved_comparisons": original,
         "archived_comparison_sha256": receipt["canonical_comparison_sha256"],
         "serving_selection_sha256": receipt["selection_sha256"],
         "preflights": probes,
-        "required_arms": [*NATIVE_ARMS, SERVING_ARMS[0]],
-        "verified_required_gpu_runs": all(arm in runs for arm in (*NATIVE_ARMS, SERVING_ARMS[0])),
-        "optional_w4_greedy": SERVING_ARMS[1] in runs,
+        "required_arms": required,
+        "verified_required_gpu_runs": all(arm in runs for arm in required),
+        "optional_w4_greedy": W4_ARMS[1] in runs,
+        "matched_serving_controls": MATCHED_CONTROLS,
+        "archived_serving_quality_references": {arm: ARMS[arm] for arm in W4_ARMS},
+        "historical_w4_artifacts": [
+            arm
+            for arm in LEGACY_W4_REFERENCES
+            if (root / "evaluation" / arm).is_dir() or (root / "preflight" / arm).is_dir()
+        ],
         "container": {"status": "PENDING", "image_digest": None},
         "formal_phase4_closure": "PENDING",
     }
@@ -580,10 +621,6 @@ def main():
         if stage == "run":
             cmd.add_argument("--review-sha256")
             cmd.add_argument("--accept-degradation", action="store_true")
-        else:
-            cmd.add_argument(
-                "--w4-replay-source-sha256", help="Allow the exact W-4 Kaggle replay patch"
-            )
     for cmd in (
         recovery,
         stages.choices["preflight"],

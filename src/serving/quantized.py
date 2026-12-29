@@ -6,6 +6,8 @@ from src.repro import Pending
 BNB_VERSION = "0.47.0"
 BNB_OPTIONS = {"quantization": "bitsandbytes", "load_format": "bitsandbytes"}
 WORKER_EVIDENCE = {"worker_extension_cls": "src.serving.quantized.Phase4WorkerEvidence"}
+NO_PREFIX_CACHE = {"enable_prefix_caching": False}
+WORKER_MEMORY = "worker torch.cuda.max_memory_allocated, inclusive of model and cache"
 RUNTIME_STATISTICS = "decompressed_float32_absmax"
 BNB_FORMAT = {
     "backend": "bitsandbytes",
@@ -82,7 +84,4 @@ def inspect_engine(engine, resolved, torch):
     workers = engine.collective_rpc("phase4_quantization")
     if len(workers) != 1:
         raise RuntimeError("W-4 requires exactly one quantized worker")
-    return {
-        "quantization": {**BNB_FORMAT, **workers[0]},
-        "memory_measurement": "worker torch.cuda.max_memory_allocated, inclusive of model and cache",
-    }
+    return {"quantization": {**BNB_FORMAT, **workers[0]}}

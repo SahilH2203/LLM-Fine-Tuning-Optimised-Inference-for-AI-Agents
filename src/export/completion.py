@@ -5,7 +5,14 @@ from tempfile import TemporaryDirectory
 
 from src.data.dedup import digest
 from src.evaluation.baseline import read_json
-from src.evaluation.completion import ARMS, NATIVE_ARMS, ORDER, SERVING_ARMS, overlay_lines
+from src.evaluation.completion import (
+    ARMS,
+    LEGACY_W4_REFERENCES,
+    NATIVE_ARMS,
+    ORDER,
+    W4_ARMS,
+    overlay_lines,
+)
 from src.export.artifacts import METHODS, Bundle, BundleCheck, safe_name, sibling
 from src.export.runtime import EXPORT_LEDGER, standalone_integrity
 from src.repro import checksum
@@ -187,9 +194,9 @@ def selection_manifest(root, models, transfer, rows, plan, config, archived):
             "candidate": selected["provenance"]["candidate"],
             "export_sha256": selected["source"]["export_sha256"],
             "default_structured_schema_order": ORDER,
-            "structured_reference": ARMS[SERVING_ARMS[0]],
-            "greedy_reference": ARMS[SERVING_ARMS[1]],
-            "generation": archived["runs"][ARMS[SERVING_ARMS[0]]]["identity"]["settings"],
+            "structured_reference": ARMS[W4_ARMS[0]],
+            "greedy_reference": ARMS[W4_ARMS[1]],
+            "generation": archived["runs"][ARMS[W4_ARMS[0]]]["identity"]["settings"],
         },
         "w_4": {
             **BNB_FORMAT,
@@ -255,7 +262,7 @@ def recover(args, root, config, rows, plan):
         != 1
     ):
         raise ValueError("The native greedy controls have different dependency locks")
-    serving = archived["runs"][ARMS[SERVING_ARMS[0]]]["identity"]["environment"]["package_freeze"]
+    serving = archived["runs"][ARMS[W4_ARMS[0]]]["identity"]["environment"]["package_freeze"]
     training = archived["runs"][ARMS[NATIVE_ARMS[0]]]["identity"]["environment"]["package_freeze"]
     overlay = overlay_lines(serving)
     if {x.split("==")[0] for x in training} & {x.split("==")[0] for x in overlay}:
@@ -300,7 +307,7 @@ def restore_completion(source, root):
                 continue
             relative = path.relative_to(anchor)
             if len(relative.parts) >= 3 and relative.parts[0] in {"preflight", "evaluation"}:
-                if relative.parts[1] not in ARMS:
+                if relative.parts[1] not in ARMS.keys() | LEGACY_W4_REFERENCES.keys():
                     raise ValueError(f"Unexpected completion arm {relative.parts[1]}")
                 local = relative.as_posix()
                 copy_member(
