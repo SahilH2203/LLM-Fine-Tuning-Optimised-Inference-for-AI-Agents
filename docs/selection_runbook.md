@@ -55,7 +55,7 @@ Use `evaluate` with the rows below. Unless specified, `--backend transformers --
 | Standalone vLLM comparisons | `--role merged --backend vllm --method METHOD --mode MODE` |
 | Matching unchanged vLLM controls | `--role control --backend vllm --mode MODE` |
 
-Run both vLLM modes, `greedy` and `constrained`, for both merged exports. Native QLoRA uses its NF4 double-quantised base with training-time casting. Equivalent structured decoding on native Transformers and PEFT is pending. Invoking native constrained evaluation writes a pending record. The vLLM path uses the same ordered XGrammar envelope and disables fallback under the pinned serving profile. [vLLM 0.10.2 structured outputs](https://docs.vllm.ai/en/v0.10.2/features/structured_outputs.html#offline-inference)
+Run both vLLM modes, `greedy` and `constrained`, for both merged exports. Native QLoRA uses its NF4 double-quantised base with training-time casting. The original evaluator retains its pending behavior for native constrained runs. Use the Phase 4 completion workflow below to run them with a verified dependency overlay and arguments-first grammar. The vLLM path uses the same ordered XGrammar envelope and disables fallback under the pinned serving profile. [vLLM 0.10.2 structured outputs](https://docs.vllm.ai/en/v0.10.2/features/structured_outputs.html#offline-inference)
 
 To merge each winner, invoke a separate process and repeat with the other method:
 
@@ -93,3 +93,58 @@ python -m scripts.phase4 --root "$NEW_ROOT" continue-ordering \
 On Kaggle this is also available as `STAGE = "continue-ordering"` in the serving profile. Set `ORDERING_SOURCE` to the original results root, `EXTERNAL_MODELS` to the original model parent, and `BASELINES` to the extracted Phase 2 input tree. Leave `RESTORE = None` for this stage. The continuation verifies and restores the old ledgers under their original identities, resolves the complete baseline snapshots, and checks the existing serving environment before resuming or running only the three new arms. Rerun the same command in the same root to resume. A single arm can be launched using `evaluate --backend vllm --mode constrained --schema-order arguments-first`.
 
 For a fresh Kaggle session, mount the private complete results backup, original standalone exports and extracted Phase 2 inputs. Keep the original exports mounted read-only and set their paths in the command. If the ablation was interrupted, run `python -m scripts.phase4 --root "$NEW_ROOT" restore --source "$PARTIAL_ORDERING_BACKUP"`, then run the continuation with the same published revision and serving freeze. Keep the original 13-run backup separate and available. A new GPU profile or a different environment fails the matched comparison. Archive the full results separately from the compact selection, exports and comparison ZIPs. The opt-in serving test uses `PHASE4_ORDERING_GPU_VALIDATION`.
+
+## Complete the Phase 4 candidate matrix
+
+Use [the completion notebook](../notebooks/phase4_completion_kaggle.ipynb) with one Tesla T4, Python 3.11 and Internet enabled. Set the published Git revision and repository URL in cell 1 and mount these five existing private inputs. Reuse the prior Kaggle datasets if they carry the exact files.
+
+| Input | Upload or reuse | Extracted layout accepted |
+|---|---|---|
+| Final Phase 4 results | `artifacts/phase4/phase4-schema-order-v1.zip` | Directory containing the audited `comparison.json`, `winners.json`, `selection/` and `evaluation/` |
+| Standalone exports | `artifacts/phase4/phase4-models.zip` or the identical `models.zip` | Parent of `lora/` and `qlora/` with each export ledger and original shards |
+| Native adapters | `artifacts/phase4/phase4_adapters_private.zip` | `phase4_transfer.json` alongside `adapters/` |
+| Frozen references | `artifacts/phase2/local-validation/phase2_validation_private.zip` | Validation-only `transfer_manifest.json` and its selected records and IDs |
+| Original baselines | `artifacts/phase2/phase2-full-results.zip` | `phase2-runs/` with `full-B0/` and `full-B1/` |
+
+The earlier greedy-fix and diagnostics ZIPs remain private supporting records. Recovery uses the final archived comparison and the Phase 3 provenance in the adapter transfer. If autodiscovery finds more than one matching input, select it explicitly in `OVERRIDES`. Enable the notebook's `HF_TOKEN` secret for downloading the pinned base in native runs. If a Kaggle dataset has auto-extracted the models, the notebook reads the original paths directly. With ZIP-only input, recovery streams the model checksums and creates no copies. Only the selected QLoRA export is staged for the W-4 loader when needed.
+
+Run cell 2 for CPU recovery. It checks every checkpoint ledger and reproduces the 18 original run entries and 29 pairs against the archived report. It writes `native.freeze.txt`, `serving.freeze.txt`, `recovery.json` and `serving-selection.json` under the private writable root. QLoRA checkpoint 800 merged FP16 is W-FP. This is a post-validation engineering selection based on lower observed training peak allocation and 992 vs 987 schema-valid results under arguments-first. Greedy exact-call counts tied at 810/1,000 and structured exact-call counts were 811 and 810. Quality superiority was not established. Keep both FP16 exports.
+
+The native environment preserves the exact greedy training freeze and adds XGrammar 0.1.23 plus its five wheel dependencies from the audited serving freeze. Existing Torch, Triton, Transformers, PEFT, tokenizer and other pins remain exact. The supported XGrammar Transformers processor creates one matcher per left-padded row and is instantiated anew for every generation. Both stop tokens are included in the grammar. The wrapper verifies the generated token sequence including EOS, while Transformers pads finished rows and the ledger records truncation at 512. The arguments-first condition was chosen on validation. Compatibility gates compare the pinned freeze minus the explicit overlay, the archived hardware profile, prompt IDs, settings and adapter provenance. GPU compatibility requires the probe. [XGrammar 0.1.23 integration](https://github.com/mlc-ai/xgrammar/blob/v0.1.23/python/xgrammar/contrib/hf.py), [Transformers 4.55.4 generation](https://github.com/huggingface/transformers/blob/v4.55.4/src/transformers/generation/utils.py), [PEFT 0.17.1 generation forwarding](https://github.com/huggingface/peft/blob/v0.17.1/src/peft/peft_model.py)
+
+W-4 uses vLLM 0.10.2 and bitsandbytes 0.47.0 to load the exact local W-FP shards with `quantization=bitsandbytes` and `load_format=bitsandbytes`. The loader quantizes to NF4 with compressed statistics and packed uint8 weights, then decompresses the statistics into FP32 at load time. A read-only worker extension checks that runtime representation and reports worker allocation through named RPCs. The FP16 engine keeps the archived attention and decoding settings. The pinned 4-bit linear implementation casts into BF16 internally and returns the original FP16 dtype. The T4 probe must demonstrate successful execution. The paired result describes the serving quantization path including this internal dtype difference. A serialized 4-bit export is not created. [vLLM 0.10.2 bitsandbytes documentation](https://docs.vllm.ai/en/v0.10.2/features/quantization/bnb.html), [pinned loader](https://docs.vllm.ai/en/v0.10.2/api/vllm/model_executor/model_loader/bitsandbytes_loader.html), [pinned linear implementation](https://docs.vllm.ai/en/v0.10.2/api/vllm/model_executor/layers/quantization/bitsandbytes.html), [worker extension interface](https://docs.vllm.ai/en/v0.10.2/api/vllm/worker/worker_base.html), [bitsandbytes 0.47.0](https://huggingface.co/docs/bitsandbytes/v0.47.0/en/reference/nn/linear4bit)
+
+Run cell 3, inspect the reports and put their printed SHA-256 values in the `REVIEWS` mapping in cell 4. The native probes use eight stratified validation examples per adapter. They check mixed lengths, replay and single-versus-batch consistency. W-4 uses 32 validation examples and compares against the identical slice of the original FP16 arm. It records runtime, peak worker allocation including model and cache, JSON/schema validity, tool selection, truncation and generation failures. A drop exceeding 15 points exact-call or 10 points schema validity gates the full run until reviewed and accepted explicitly. These are operational thresholds for a small probe. Runtime or ordering failures stop the arm. Run every arm sequentially in a separate process.
+
+| Cell 4 arm | Full validation | Reused matched reference |
+|---|---:|---|
+| `native-lora` | 1,000 | LoRA FP16 adapter greedy |
+| `native-qlora` | 1,000 | QLoRA NF4 adapter greedy |
+| `w4-constrained` | 1,000 | QLoRA merged FP16 arguments-first |
+| `w4-greedy` (optional, if a separate W-4 greedy contrast is needed) | 1,000 | QLoRA merged FP16 greedy |
+
+Cell 5 writes `comparison.json` with the original 29 comparisons, up to four required new pairs, and the optional W-4 greedy pair. It writes `phase4-completion-evidence.zip` with compact metadata and `phase4-completion-results.zip` with the new atomic ledgers and predictions. Download the results ZIP privately after each session. For an interrupted run, use `python -m scripts.phase4_completion --root "$ROOT" backup` to capture committed batches. Attach that ZIP in the next session, set `RESUME`, rerun recovery and use the same original reviews, Git revision and locks. A checksum-verified complete arm skips model loading. A partial arm verifies identity and batch order before appending. Unmatched GPU, driver, locks or engine cause the same-profile comparison to stop.
+
+The original native greedy generation took about 21 minutes for LoRA and 39 for QLoRA. The FP16 serving reference took about 10 minutes. Budget roughly 1.5–3 hours for the three full runs plus environment and model startup. These are planning estimates. Use the probe's measured ETA to schedule the actual run. Allow about **20–25 GiB free writable space** for two CUDA environments, wheel installation, a ~3 GiB native base cache, up to ~3 GiB for staging the selected export from ZIP, and ledgers. Mounted input archives total about 7.5 GiB. Reuse the extracted model inputs or split the native and serving stages across sessions if writable storage is tight.
+
+The opt-in tests in `tests/gpu/test_phase4_completion_gpu.py` use a CPU pytest runner to launch the exact GPU interpreters in `PHASE4_COMPLETION_NATIVE_PYTHON` and `PHASE4_COMPLETION_SERVING_PYTHON`. Point `PHASE4_COMPLETION_GPU_ROOT` at a fresh recovered workspace. Set `PHASE4_COMPLETION_GPU_VALIDATION`, `PHASE4_COMPLETION_GPU_ADAPTERS` and `PHASE4_COMPLETION_GPU_MODELS` to the private inputs. These tests exercise the probes and the pinned processor's mixed-length EOS handling without scheduling full evaluations.
+
+### Container provenance
+
+Kaggle records the serving runtime lock and GPU profile. The container image digest remains pending there. On a suitable Docker GPU host, use `recover` to prepare a separate workspace without restored completion preflights. Build the dedicated image from its recovered serving freeze and pin the base image by digest. Mount the published checkout read-only, the private inputs read-only and the completion workspace writable. Track the reference image digests and the actual container image ID alongside the new GPU probe.
+
+```sh
+docker build --secret id=serving_freeze,src="$ROOT/serving.freeze.txt" \
+  --build-arg PYTHON_IMAGE="$PINNED_PYTHON_IMAGE" \
+  -f docker/phase4-completion.Dockerfile -t local/phase4-completion .
+docker image inspect local/phase4-completion --format '{{json .RepoDigests}} {{.Id}}'
+IMAGE_ID=$(docker image inspect local/phase4-completion --format '{{.Id}}')
+docker run --name phase4-w4-probe --gpus '"device=0"' --ipc=host \
+  -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/workspace \
+  -v "$PWD:/workspace:ro" -v "$ROOT:/phase4:rw" -v "$PRIVATE_INPUTS:/input:ro" \
+  "$IMAGE_ID" --root /phase4 preflight --arm w4-constrained \
+  --models /input/phase4-models.zip --validation /input/phase2_validation_private.zip
+docker inspect phase4-w4-probe --format '{{.Image}}'
+```
+
+Retain the image inspection, actual probe and GPU evidence together. A published registry image can provide its immutable repository digest. An image ID identifies a local build and the Python freeze hash identifies the package list.

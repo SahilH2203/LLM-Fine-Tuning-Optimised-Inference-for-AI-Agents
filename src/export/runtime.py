@@ -261,7 +261,7 @@ def transformers_greedy_options(model, tokenizer, settings):
     return options
 
 
-def make_transformers_generator(model, tokenizer, config, torch, stop_ids=None):
+def make_transformers_generator(model, tokenizer, config, torch, stop_ids=None, *, grammar=None):
     settings = generation_settings(config, tokenizer, stop_ids)
     stops = settings["stop_token_ids"]
     maximum = settings["max_tokens"]
@@ -270,13 +270,19 @@ def make_transformers_generator(model, tokenizer, config, torch, stop_ids=None):
 
     def infer(prompts):
         ids, mask, width = left_pad(prompts, tokenizer.pad_token_id)
+        options = decoding_options
+        if grammar is not None:
+            from xgrammar.contrib.hf import LogitsProcessor
+
+            # The upstream processor has one matcher per row and is single-use.
+            options = {**options, "logits_processor": [LogitsProcessor(grammar)]}
         torch.cuda.synchronize()
         start = perf_counter()
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
             outputs = model.generate(
                 input_ids=torch.tensor(ids, device="cuda"),
                 attention_mask=torch.tensor(mask, device="cuda"),
-                **decoding_options,
+                **options,
             )
         torch.cuda.synchronize()
         elapsed = perf_counter() - start
@@ -284,6 +290,14 @@ def make_transformers_generator(model, tokenizer, config, torch, stop_ids=None):
         for generated in outputs[:, width:].tolist():
             end = next((i for i, token in enumerate(generated) if token in stops), None)
             tokens = generated if end is None else generated[: end + 1]
+            if grammar is not None:
+                from xgrammar import GrammarMatcher
+
+                matcher = GrammarMatcher(grammar)
+                if not all(
+                    matcher.accept_token(token) for token in tokens
+                ) or matcher.is_terminated() != (end is not None):
+                    raise RuntimeError("Generated tokens violated the native grammar")
             rows.append(
                 {
                     "raw_text": tokenizer.decode(
@@ -295,6 +309,7 @@ def make_transformers_generator(model, tokenizer, config, torch, stop_ids=None):
                     "runtime_failure": None
                     if end is not None or len(tokens) == maximum
                     else "unexpected_stop",
+                    **({"generated_token_ids": tokens} if grammar is not None else {}),
                 }
             )
         return rows, elapsed, torch.cuda.max_memory_allocated()
@@ -435,7 +450,15 @@ def reload_model(directory, torch, provenance):
 
 
 def make_vllm_generator(
-    model_path, tokenizer, config, mode, torch, stop_ids=None, *, schema_order="name-first"
+    model_path,
+    tokenizer,
+    config,
+    mode,
+    torch,
+    stop_ids=None,
+    *,
+    schema_order="name-first",
+    quantized=False,
 ):
     from vllm import LLM
 
@@ -443,7 +466,13 @@ def make_vllm_generator(
 
     backend = config["structured_backend"]
     settings = generation_settings(config, tokenizer, stop_ids)
-    options = engine_options(config, backend=backend)
+    if quantized and model_path is None:
+        raise ValueError("Completion quantization requires a verified local FP16 export")
+    options = engine_options(config, backend=backend, quantized=quantized)
+    if quantized:
+        from src.serving.quantized import WORKER_EVIDENCE
+
+        options.update(WORKER_EVIDENCE)
     revision = None if model_path else config["revisions"]["model_revision"]
     engine = LLM(
         model=str(model_path or config["data"]["model"]),
@@ -454,11 +483,15 @@ def make_vllm_generator(
         **options,
     )
     resolved = engine.llm_engine.vllm_config
-    if (
-        resolved.decoding_config.backend != backend
-        or resolved.model_config.quantization is not None
+    if resolved.decoding_config.backend != backend or resolved.model_config.quantization != (
+        "bitsandbytes" if quantized else None
     ):
         raise RuntimeError("vLLM resolved an unexpected backend or quantization")
+    quantization = {}
+    if quantized:
+        from src.serving.quantized import inspect_engine
+
+        quantization = inspect_engine(engine, resolved, torch)
     constrained = mode == "constrained"
     if constrained:
         check_xgrammar(
@@ -471,8 +504,13 @@ def make_vllm_generator(
     )
 
     def infer(prompts):
-        rows, duration = generate_batch(engine, prompts, params)
-        return rows, duration, torch.cuda.max_memory_allocated()
+        rows, duration = generate_batch(engine, prompts, params, record_tokens=quantized)
+        peak = (
+            engine.collective_rpc("phase4_peak_allocated")[0]
+            if quantized
+            else torch.cuda.max_memory_allocated()
+        )
+        return rows, duration, peak
 
     return (
         infer,
@@ -482,6 +520,7 @@ def make_vllm_generator(
             "options": options,
             "structured_backend": backend if mode == "constrained" else None,
             "xgrammar_version": version("xgrammar"),
+            **quantization,
             **({"schema": schema_identity(schema_order)} if constrained else {}),
         },
     )

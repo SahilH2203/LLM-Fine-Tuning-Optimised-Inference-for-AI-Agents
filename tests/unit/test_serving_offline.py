@@ -23,7 +23,7 @@ def fake_xgrammar(monkeypatch):
 
 def test_xgrammar_schema_preserves_call_property_order(fake_xgrammar):
     module, matcher = fake_xgrammar
-    matcher.accept_string.side_effect = [True, True, False, False]
+    matcher.accept_string.side_effect = [True, True, True, True, False, False, False, False]
 
     check_xgrammar(object(), 128)
 
@@ -36,10 +36,10 @@ def test_xgrammar_schema_preserves_call_property_order(fake_xgrammar):
 
 def test_xgrammar_checks_arguments_first_and_rejects_reverse(fake_xgrammar):
     module, matcher = fake_xgrammar
-    matcher.accept_string.side_effect = [True, True, False, False, False]
+    matcher.accept_string.side_effect = [True, True, True, True, False, False, False, False, False]
     check_xgrammar(object(), 128, "arguments-first", verify_order=True)
     module.GrammarCompiler.return_value.compile_json_schema.assert_called_once_with(
-        schema_serialization("arguments-first")
+        schema_serialization("arguments-first"), strict_mode=True
     )
     for index, order in ((1, ["arguments", "name"]), (-1, ["name", "arguments"])):
         text = matcher.accept_string.call_args_list[index].args[0]
@@ -49,8 +49,8 @@ def test_xgrammar_checks_arguments_first_and_rejects_reverse(fake_xgrammar):
 @pytest.mark.parametrize(
     ("outcomes", "case", "expected", "actual"),
     [
-        ([True, False], "nested arguments", True, False),
-        ([True, True, True], "extra envelope field", False, True),
+        ([True, True, True, False], "nested arguments", True, False),
+        ([True, True, True, True, True], "extra envelope field", False, True),
     ],
 )
 def test_xgrammar_reports_failing_case(fake_xgrammar, outcomes, case, expected, actual):

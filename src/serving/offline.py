@@ -98,16 +98,26 @@ def sampling_params(settings, backend=None, *, schema_json=None):
     return SamplingParams(**options)
 
 
-def check_xgrammar(tokenizer, vocab_size, order="name-first", *, verify_order=False):
+def check_xgrammar(
+    tokenizer, vocab_size, order="name-first", *, verify_order=False, stop_token_ids=None
+):
     import xgrammar
 
-    info = xgrammar.TokenizerInfo.from_huggingface(tokenizer, vocab_size=vocab_size)
-    grammar = xgrammar.GrammarCompiler(info).compile_json_schema(schema_serialization(order))
-    sample = {"name": "example", "arguments": {"nested": [{"enabled": True}, 2]}}
+    info = xgrammar.TokenizerInfo.from_huggingface(
+        tokenizer, vocab_size=vocab_size, stop_token_ids=stop_token_ids
+    )
+    grammar = xgrammar.GrammarCompiler(info).compile_json_schema(
+        schema_serialization(order), strict_mode=True
+    )
+    empty = {"name": "empty", "arguments": {}}
+    sample = {"name": "example", "arguments": {"nested": [{"name": True}, 2]}}
     if order == "arguments-first":
+        empty["name"] = empty.pop("name")
         sample["name"] = sample.pop("name")
     examples = (
         ("empty calls", '{"calls":[]}', True),
+        ("empty arguments", json.dumps({"calls": [empty]}), True),
+        ("multiple calls", json.dumps({"calls": [empty, sample]}), True),
         (
             "nested arguments",
             json.dumps({"calls": [sample]}, separators=(",", ":")),
@@ -116,9 +126,11 @@ def check_xgrammar(tokenizer, vocab_size, order="name-first", *, verify_order=Fa
         ("extra envelope field", '{"calls":[],"extra":0}', False),
         (
             "extra call field",
-            '{"calls":[{"name":"example","arguments":{},"extra":0}]}',
+            json.dumps({"calls": [{**empty, "extra": 0}]}),
             False,
         ),
+        ("missing arguments", '{"calls":[{"name":"example"}]}', False),
+        ("invalid envelope", '{"calls":{}}', False),
     )
     if verify_order:
         reverse = dict(reversed(sample.items()))
@@ -131,9 +143,21 @@ def check_xgrammar(tokenizer, vocab_size, order="name-first", *, verify_order=Fa
                 f"XGrammar compatibility case '{case}' failed "
                 f"(expected accepted={expected}, actual accepted={accepted})"
             )
+    if stop_token_ids is not None:
+        empty_call_tokens = tokenizer.encode('{"calls":[]}', add_special_tokens=False)
+        for stop in stop_token_ids:
+            matcher = xgrammar.GrammarMatcher(grammar)
+            if (
+                matcher.accept_token(stop)
+                or not all(matcher.accept_token(token) for token in empty_call_tokens)
+                or not matcher.accept_token(stop)
+                or not matcher.is_terminated()
+            ):
+                raise RuntimeError("XGrammar stop tokens do not enforce a complete envelope")
+    return grammar
 
 
-def generate_batch(engine, prompts, params):
+def generate_batch(engine, prompts, params, *, record_tokens=False):
     started = perf_counter()
     outputs = engine.generate(prompts, sampling_params=params, use_tqdm=False)
     elapsed = perf_counter() - started
@@ -153,6 +177,7 @@ def generate_batch(engine, prompts, params):
                 "runtime_failure": None
                 if request.finished and output.finish_reason in ("stop", "length")
                 else "generation_not_completed",
+                **({"generated_token_ids": list(output.token_ids)} if record_tokens else {}),
             }
         )
     return rows, elapsed

@@ -5,6 +5,12 @@ verified_transformers_merge_revision: 6af870ed8dbaf64cb49e9de7afdde264b3368fa2
 legacy_ordering_revisions:
   - 6af870ed8dbaf64cb49e9de7afdde264b3368fa2
   - b297b909fe5f03a184c212c3c8d82cd2ab40f803
+completion:
+  comparison_sha256: ab10d12f65488f8e40b648747ec1b7a6c698d2cffa2c0f958c0e9a055a16b3b0
+  native_probe_count: 8
+  serving_probe_count: 32
+  serving_probe_exact_drop: 0.15
+  serving_probe_schema_drop: 0.10
 selection_count: 200
 preflight_count: 8
 batch_size: 4

@@ -165,7 +165,7 @@ def score_run(directory, identity, rows):
     return scored, summary
 
 
-def run_batches(directory, identity, rows, prompts, generate):
+def run_batches(directory, identity, rows, prompts, generate, *, progress_every=None):
     ids = [row["example_id"] for row in rows]
     if (
         len(set(ids)) != len(ids)
@@ -185,6 +185,7 @@ def run_batches(directory, identity, rows, prompts, generate):
         "timestamp": timestamp(),
     }
     try:
+        first_batch = len(batches)
         for offset in range(len(batches) * size, len(rows), size):
             index = offset // size
             requests = prompts[offset : offset + size]
@@ -208,6 +209,11 @@ def run_batches(directory, identity, rows, prompts, generate):
             write_json(
                 directory / f"batch-{index:06}.json", {"payload": batch, "sha256": digest(batch)}
             )
+            done = min(offset + size, len(rows))
+            if progress_every and ((index + 1) % progress_every == 0 or done == len(rows)):
+                processed = done - first_batch * size
+                eta = (perf_counter() - start) * (len(rows) - done) / processed
+                print(f"{directory.name} {done}/{len(rows)}, ETA {eta / 60:.1f} min", flush=True)
         scored, summary = score_run(directory, identity, rows)
         write_json(directory / "metrics.json", summary)
         temporary = directory / ".predictions.tmp"

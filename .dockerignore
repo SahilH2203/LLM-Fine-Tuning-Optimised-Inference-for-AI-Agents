@@ -1,5 +1,6 @@
 **
 !docker/
 !docker/phase0.Dockerfile
+!docker/phase4-completion.Dockerfile
 !requirements/
 !requirements/serving.txt
