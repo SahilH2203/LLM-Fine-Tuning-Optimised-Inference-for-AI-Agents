@@ -64,6 +64,55 @@ from src.training.model import tokenizer_for
 LABELS = dict(
     zip(("native-lora", "native-qlora", "w4-constrained", "w4-greedy"), ARMS, strict=True)
 )
+REPLAY_BASE_REVISION = "f82bf7185dd56ed1b1ab73764f614400db811b16"
+W4_REPLAY_PROTOCOL = "prefix-cache-reset-ordered-passes-v1"
+W4_REPLAY_FILES = ("scripts/phase4_completion.py", "src/export/runtime.py")
+
+
+def w4_replay_source_sha256():
+    # Compare the same source across a Kaggle worktree and a later clean checkout.
+    return digest(
+        {name: project_path(name).read_text(encoding="utf-8") for name in W4_REPLAY_FILES}
+    )
+
+
+def check_checkout(args, revision):
+    if revision["commit"] and revision["dirty"] is False and not sys.flags.optimize:
+        return
+    if (
+        not sys.flags.optimize
+        and args.stage == "preflight"
+        and args.arm in SERVING_ARMS
+        and revision["commit"] == REPLAY_BASE_REVISION
+        and revision["dirty"] is True
+        and sorted(line.lstrip() for line in revision["status"])
+        == [f"M {name}" for name in W4_REPLAY_FILES]
+        and getattr(args, "w4_replay_source_sha256", None) == w4_replay_source_sha256()
+    ):
+        return
+    raise Pending("Use a clean published revision and Python assertions enabled")
+
+
+def preflight_path(root, arm):
+    filename = "preflight.json" if arm in NATIVE_ARMS else "preflight-cache-replay-v1.json"
+    return root / "preflight" / arm / filename
+
+
+def probe_revision_compatible(probe, revision):
+    recorded = probe["identity"]["git_commit"]
+    if probe["arm"] in NATIVE_ARMS:
+        # This change affects W-4 probes only. The prior native probes keep their revision.
+        return recorded in {revision, REPLAY_BASE_REVISION}
+    return recorded == revision or (
+        recorded == REPLAY_BASE_REVISION and probe.get("replay", {}).get("checkout_dirty") is True
+    )
+
+
+def probe_matches_identity(probe, identity):
+    saved = probe["identity"]
+    return probe_revision_compatible(probe, identity["git_commit"]) and (
+        {**saved, "git_commit": identity["git_commit"]} == identity
+    )
 
 
 def verified_workspace(root, plan, config):
@@ -135,8 +184,7 @@ def generator(args, root, rows, plan, config, reference, receipt, selection, sta
     native = args.arm in NATIVE_ARMS
     backend = "transformers" if native else "vllm"
     revision = git_state()
-    if not revision["commit"] or revision["dirty"] is not False or sys.flags.optimize:
-        raise Pending("Use a clean published revision and Python assertions enabled")
+    check_checkout(args, revision)
     torch, context = setup_gpu(config, root / "hardware" / args.arm, backend)
     started = perf_counter()
     if native:
@@ -201,6 +249,28 @@ def validate_outputs(predictions, *, constrained, require_observed_order=False):
     return diagnostics
 
 
+def replay_probe_batches(batches, infer, *, native):
+    if native:
+        passes = ((infer(batch), infer(batch)) for batch in batches)
+    else:
+        reset = getattr(infer, "reset_prefix_cache", None)
+        if not callable(reset):
+            raise RuntimeError("W-4 replay requires a prefix-cache reset before each probe pass")
+        reset()
+        first_pass = [infer(batch) for batch in batches]
+        reset()
+        second_pass = [infer(batch) for batch in batches]
+        passes = zip(first_pass, second_pass, strict=True)
+    for index, ((predicted, seconds, allocation), (replay, _, replay_peak)) in enumerate(passes):
+        if predicted != replay:
+            raise RuntimeError(
+                f"Deterministic preflight replay changed generated tokens or outputs in batch {index + 1}"
+            )
+        if not native and any("generated_token_ids" not in row for row in predicted):
+            raise RuntimeError("W-4 replay requires generated token IDs for every output")
+        yield predicted, seconds, max(allocation, replay_peak)
+
+
 def preflight(
     args, root, rows, config, reference_predictions, identity, prompts, infer, load_seconds
 ):
@@ -216,15 +286,14 @@ def preflight(
         raise ValueError("Preflight cannot verify mixed-length batches")
     if native:
         verify_batch(infer, tokens[:size])
+    batches = [tokens[offset : offset + size] for offset in range(0, len(sample), size)]
     scored, elapsed, peak = [], 0, 0
-    for offset in range(0, len(sample), size):
-        batch = tokens[offset : offset + size]
-        predicted, seconds, allocation = infer(batch)
-        replay, _, replay_peak = infer(batch)
-        if predicted != replay:
-            raise RuntimeError("Deterministic preflight replay changed generated tokens or outputs")
+    for index, (predicted, seconds, allocation) in enumerate(
+        replay_probe_batches(batches, infer, native=native)
+    ):
+        offset = index * size
         elapsed += seconds
-        peak = max(peak, allocation, replay_peak)
+        peak = max(peak, allocation)
         for pred, row in zip(predicted, sample[offset : offset + size], strict=True):
             scored.append(
                 {
@@ -263,7 +332,15 @@ def preflight(
             "memory_measurement", "native process torch.cuda.max_memory_allocated, including model"
         ),
     }
-    path = root / "preflight" / args.arm / "preflight.json"
+    if not native:
+        result["replay"] = {
+            "protocol": W4_REPLAY_PROTOCOL,
+            "prefix_cache_resets": 2,
+            "ordered_batch_count": len(batches),
+            "source_sha256": w4_replay_source_sha256(),
+            "checkout_dirty": git_state()["dirty"],
+        }
+    path = preflight_path(root, args.arm)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, result)
     print(
@@ -275,12 +352,16 @@ def preflight(
 
 
 def reviewed_preflight(root, args, identity=None):
-    path = root / "preflight" / args.arm / "preflight.json"
+    path = preflight_path(root, args.arm)
     if not path.is_file() or not args.review_sha256 or checksum(path) != args.review_sha256:
         raise Pending(f"Review {path} and supply its SHA-256 before starting the full run")
     probe = read_json(path)
-    if (identity is not None and probe["identity"] != identity) or probe["arm"] != args.arm:
+    if probe["arm"] != args.arm or (
+        identity is not None and not probe_matches_identity(probe, identity)
+    ):
         raise ValueError("Preflight used a different full-run identity")
+    if args.arm in SERVING_ARMS:
+        check_w4_probe_source(probe)
     if probe["status"] == "REVIEW_REQUIRED" and not args.accept_degradation:
         raise Pending("W-4 degraded on the probe. Inspect the paired evidence before accepting it")
     if probe["status"] not in {"PASS", "REVIEW_REQUIRED"}:
@@ -290,6 +371,17 @@ def reviewed_preflight(root, args, identity=None):
         "preflight_status": probe["status"],
         "accepted_degradation": probe["status"] == "REVIEW_REQUIRED",
     }
+
+
+def check_w4_probe_source(probe):
+    replay = probe.get("replay", {})
+    if (
+        probe.get("deterministic_replay") is not True
+        or replay.get("protocol") != W4_REPLAY_PROTOCOL
+        or replay.get("prefix_cache_resets") != 2
+        or replay.get("source_sha256") != w4_replay_source_sha256()
+    ):
+        raise Pending("Run the W-4 probe with the current ordered prefix-cache replay code")
 
 
 def completed(root, arm, rows, plan, config, receipt, reference):
@@ -302,15 +394,20 @@ def completed(root, arm, rows, plan, config, receipt, reference):
     manifest_record = verify_run(directory, identity)
     predictions, metrics = score_run(directory, identity, rows)
     review = read_json(directory / "review.json")
-    probe = directory.parent.parent / "preflight" / arm / "preflight.json"
+    probe = preflight_path(root, arm)
+    if arm in SERVING_ARMS and (
+        not probe.is_file() or checksum(probe) != review["preflight_sha256"]
+    ):
+        # Historical completed runs keep the original probe they actually reviewed.
+        probe = probe.with_name("preflight.json")
     preflight_record = read_json(probe)
     if (
         digest(plan) != identity["plan_sha256"]
         or manifest_record["git"]["commit"] != identity["git_commit"]
         or manifest_record["git"]["dirty"] is not False
         or checksum(probe) != review["preflight_sha256"]
-        or preflight_record["identity"] != identity
         or preflight_record["arm"] != arm
+        or not probe_matches_identity(preflight_record, identity)
         or preflight_record["status"] != review["preflight_status"]
         or preflight_record["status"] not in {"PASS", "REVIEW_REQUIRED"}
         or review["accepted_degradation"] != (preflight_record["status"] == "REVIEW_REQUIRED")
@@ -328,11 +425,15 @@ def execute(args, root, rows, plan, config, receipt, selection):
     if completed(root, args.arm, rows, plan, config, receipt, reference):
         print(f"Verified existing PASS {args.arm}", flush=True)
         return
-    probe = root / "preflight" / args.arm / "preflight.json"
+    probe = preflight_path(root, args.arm)
     if args.stage == "preflight" and probe.is_file():
         saved = read_json(probe)
+        if saved["arm"] != args.arm:
+            raise ValueError("Saved preflight belongs to a different evaluation arm")
         verify_pair(reference, saved["identity"], args.arm, receipt, config)
-        if saved["identity"]["git_commit"] != git_state()["commit"]:
+        if args.arm in SERVING_ARMS:
+            check_w4_probe_source(saved)
+        if not probe_revision_compatible(saved, git_state()["commit"]):
             raise Pending("Use the original completion revision to resume this preflight")
         print(f"{saved['status']} {args.arm}. Review SHA-256 {checksum(probe)}")
         return
@@ -376,7 +477,7 @@ def packaging(root, *, full):
             "serving.freeze.txt",
         )
     ]
-    files += sorted((root / "preflight").glob("*/preflight.json"))
+    files += sorted((root / "preflight").glob("*/preflight*.json"))
     for path in sorted((root / "evaluation").glob("*/*")):
         if path.is_file() and (
             full or path.name in {"identity.json", "manifest.json", "metrics.json", "review.json"}
@@ -400,7 +501,7 @@ def report(root, rows, plan, config, receipt):
     probes, runs, pending = {}, {}, {}
     for arm in ARMS:
         ref, predictions = verified_reference(root, arm, rows, plan, config)
-        probe = root / "preflight" / arm / "preflight.json"
+        probe = preflight_path(root, arm)
         if probe.is_file():
             probes[arm] = {"sha256": checksum(probe), "status": read_json(probe)["status"]}
         record = completed(root, arm, rows, plan, config, receipt, ref)
@@ -479,6 +580,10 @@ def main():
         if stage == "run":
             cmd.add_argument("--review-sha256")
             cmd.add_argument("--accept-degradation", action="store_true")
+        else:
+            cmd.add_argument(
+                "--w4-replay-source-sha256", help="Allow the exact W-4 Kaggle replay patch"
+            )
     for cmd in (
         recovery,
         stages.choices["preflight"],

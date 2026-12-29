@@ -512,6 +512,9 @@ def make_vllm_generator(
         )
         return rows, duration, peak
 
+    if quantized:
+        infer.reset_prefix_cache = lambda: reset_vllm_prefix_cache(engine)
+
     return (
         infer,
         settings,
@@ -524,6 +527,14 @@ def make_vllm_generator(
             **({"schema": schema_identity(schema_order)} if constrained else {}),
         },
     )
+
+
+def reset_vllm_prefix_cache(engine):
+    if engine.llm_engine.has_unfinished_requests():
+        raise RuntimeError("Cannot reset the W-4 prefix cache with unfinished requests")
+    # vLLM 0.10.2 V1 acknowledges the synchronous reset but returns None.
+    if engine.reset_prefix_cache() is False:
+        raise RuntimeError("vLLM rejected the W-4 prefix-cache reset")
 
 
 def release(torch):

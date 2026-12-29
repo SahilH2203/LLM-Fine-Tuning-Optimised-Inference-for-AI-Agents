@@ -7,7 +7,19 @@ from zipfile import ZipFile
 
 import pytest
 
-from scripts.phase4_completion import preflight, reviewed_preflight
+from scripts.phase4_completion import (
+    NATIVE_ARMS,
+    REPLAY_BASE_REVISION,
+    SERVING_ARMS,
+    W4_REPLAY_FILES,
+    check_checkout,
+    preflight,
+    preflight_path,
+    probe_matches_identity,
+    replay_probe_batches,
+    reviewed_preflight,
+    w4_replay_source_sha256,
+)
 from src.data.dedup import digest
 from src.evaluation.completion import (
     NATIVE_CONSTRAINT,
@@ -19,7 +31,7 @@ from src.evaluation.completion import (
 from src.evaluation.scoring import score_prediction
 from src.evaluation.selection import phase4_config
 from src.export.completion import archive_reference, restore_completion
-from src.export.runtime import make_transformers_generator
+from src.export.runtime import make_transformers_generator, reset_vllm_prefix_cache
 from src.repro import Pending, checksum, write_json
 from src.serving.offline import engine_options, schema_identity
 from src.serving.quantized import (
@@ -195,7 +207,12 @@ def test_severe_w4_probe_requires_explicit_review(tmp_path):
     config = phase4_config()
     config["phase4"]["completion"]["serving_probe_count"] = 4
     args = SimpleNamespace(arm="w4-vllm-greedy", review_sha256=None, accept_degradation=False)
-    identity = {"mode": "greedy", "settings": {"batch_size": 4}, "environment": {}}
+    identity = {
+        "git_commit": REPLAY_BASE_REVISION,
+        "mode": "greedy",
+        "settings": {"batch_size": 4},
+        "environment": {},
+    }
     target = [{"name": "example", "arguments": {}}]
     rows = [
         {"example_id": str(i), "prompt_tokens": i + 1, "target": {"calls": target}, "tools": []}
@@ -226,6 +243,17 @@ def test_severe_w4_probe_requires_explicit_review(tmp_path):
         {**good, "example_id": r["example_id"], **score_prediction(good, target, tools)}
         for r in rows
     ]
+    legacy = tmp_path / "preflight" / args.arm / "preflight.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b'{"status":"PASS"}\n')
+    args.review_sha256 = checksum(legacy)
+    with pytest.raises(Pending, match="Review"):
+        reviewed_preflight(tmp_path, args)
+
+    def infer(batch):
+        return [broken] * len(batch), 1, 16
+
+    infer.reset_prefix_cache = lambda: None
     preflight(
         args,
         tmp_path,
@@ -234,16 +262,113 @@ def test_severe_w4_probe_requires_explicit_review(tmp_path):
         reference,
         identity,
         prompts,
-        lambda p: ([broken] * len(p), 1, 16),
+        infer,
         2,
     )
-    with pytest.raises(Pending, match="Review"):
-        reviewed_preflight(tmp_path, args)
-    args.review_sha256 = checksum(tmp_path / "preflight" / args.arm / "preflight.json")
+    assert legacy.read_bytes() == b'{"status":"PASS"}\n'
+    args.review_sha256 = checksum(preflight_path(tmp_path, args.arm))
     with pytest.raises(Pending, match="degraded"):
         reviewed_preflight(tmp_path, args, identity)
     args.accept_degradation = True
     assert reviewed_preflight(tmp_path, args, identity)["accepted_degradation"]
+    path = preflight_path(tmp_path, args.arm)
+    changed = json.loads(path.read_text(encoding="utf-8"))
+    changed["replay"]["source_sha256"] = "different"
+    write_json(path, changed)
+    args.review_sha256 = checksum(path)
+    with pytest.raises(Pending, match="current ordered prefix-cache replay"):
+        reviewed_preflight(tmp_path, args, identity)
+
+
+def test_w4_probe_replays_all_batches_with_the_same_initial_cache_and_history():
+    events, history = [], [100]
+    batches = [list(range(begin, begin + 4)) for begin in range(0, 32, 4)]
+
+    def reset():
+        events.append("reset")
+        history.clear()
+
+    def infer(batch):
+        events.append(batch)
+        history.extend(batch)
+        # Outputs depend on the cache history, just as in the Kaggle diagnostic.
+        return (
+            [{"generated_token_ids": [sum(history)], "raw_text": str(row)} for row in batch],
+            1,
+            2,
+        )
+
+    infer.reset_prefix_cache = reset
+    first, *_ = infer(batches[0])
+    repeated, *_ = infer(batches[0])
+    assert first != repeated
+    events.clear()
+    outputs = list(replay_probe_batches(batches, infer, native=False))
+    assert len(outputs) == 8
+    assert events == ["reset", *batches, "reset", *batches]
+
+
+@pytest.mark.parametrize("changed", [{"generated_token_ids": [2]}, {"raw_text": "changed"}])
+def test_w4_probe_rejects_token_and_output_changes_after_equal_resets(changed):
+    first = {"generated_token_ids": [1], "raw_text": "same"}
+    responses = iter(([first], [{**first, **changed}]))
+
+    def infer(batch):
+        return next(responses), 1, 2
+
+    infer.reset_prefix_cache = lambda: None
+    with pytest.raises(RuntimeError, match="changed generated tokens or outputs in batch 1"):
+        list(replay_probe_batches([[0]], infer, native=False))
+
+
+def test_vllm_reset_requires_no_pending_requests_and_rejects_reset_failure():
+    calls = []
+    core = SimpleNamespace(has_unfinished_requests=lambda: True)
+    engine = SimpleNamespace(llm_engine=core, reset_prefix_cache=lambda: calls.append("reset"))
+    with pytest.raises(RuntimeError, match="unfinished requests"):
+        reset_vllm_prefix_cache(engine)
+    assert not calls
+    core.has_unfinished_requests = lambda: False
+    reset_vllm_prefix_cache(engine)
+    assert calls == ["reset"]
+    engine.reset_prefix_cache = lambda: False
+    with pytest.raises(RuntimeError, match="rejected"):
+        reset_vllm_prefix_cache(engine)
+
+
+def test_revision_compatibility_preserves_only_the_named_prior_probes():
+    saved = {"git_commit": REPLAY_BASE_REVISION, "settings": {"batch_size": 4}}
+    current = {**saved, "git_commit": "new"}
+    for arm in NATIVE_ARMS:
+        assert probe_matches_identity({"arm": arm, "identity": saved}, current)
+    w4 = {"arm": SERVING_ARMS[0], "identity": saved, "replay": {"checkout_dirty": True}}
+    assert probe_matches_identity(w4, current)
+    assert not probe_matches_identity(w4, {**current, "settings": {"batch_size": 8}})
+    assert not probe_matches_identity({**w4, "replay": {}}, current)
+    assert not probe_matches_identity(
+        {**w4, "identity": {**saved, "git_commit": "foreign"}}, current
+    )
+
+
+def test_kaggle_hotfix_allows_only_the_exact_w4_preflight_checkout():
+    args = SimpleNamespace(
+        stage="preflight", arm=SERVING_ARMS[0], w4_replay_source_sha256=w4_replay_source_sha256()
+    )
+    state = {
+        "commit": REPLAY_BASE_REVISION,
+        "dirty": True,
+        "status": [f" M {name}" for name in W4_REPLAY_FILES],
+    }
+    check_checkout(args, state)
+    for overrides in (
+        {"stage": "run"},
+        {"arm": NATIVE_ARMS[0]},
+        {"w4_replay_source_sha256": "different"},
+    ):
+        with pytest.raises(Pending, match="clean published revision"):
+            check_checkout(SimpleNamespace(**(vars(args) | overrides)), state)
+    with pytest.raises(Pending, match="clean published revision"):
+        check_checkout(args, {**state, "status": [*state["status"], " M src/serving/offline.py"]})
 
 
 def test_generator_uses_fresh_processor_and_ignores_post_eos_padding(monkeypatch):

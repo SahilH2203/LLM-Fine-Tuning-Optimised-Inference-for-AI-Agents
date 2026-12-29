@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.phase4_completion import LABELS
+from scripts.phase4_completion import LABELS, W4_REPLAY_PROTOCOL, preflight_path
 
 
 @pytest.mark.gpu
@@ -38,7 +38,7 @@ def test_completion_validation_preflight(arm):
         ],
         check=True,
     )
-    probe = Path(root) / "preflight" / LABELS[arm] / "preflight.json"
+    probe = preflight_path(Path(root), LABELS[arm])
     report = json.loads(probe.read_text(encoding="utf-8"))
     assert report["deterministic_replay"] and report["mixed_length_batch"]
     assert report["peak_allocated_bytes"] > 0
@@ -48,6 +48,9 @@ def test_completion_validation_preflight(arm):
     else:
         assert report["status"] in {"PASS", "REVIEW_REQUIRED"}
         assert report["identity"]["environment"]["quantization"]["packed_linear_layers"] > 0
+        assert report["replay"]["protocol"] == W4_REPLAY_PROTOCOL
+        assert report["replay"]["prefix_cache_resets"] == 2
+        assert report["replay"]["ordered_batch_count"] == 8
 
 
 @pytest.mark.gpu
