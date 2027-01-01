@@ -261,7 +261,9 @@ def transformers_greedy_options(model, tokenizer, settings):
     return options
 
 
-def make_transformers_generator(model, tokenizer, config, torch, stop_ids=None, *, grammar=None):
+def make_transformers_generator(
+    model, tokenizer, config, torch, stop_ids=None, *, grammar=None, record_tokens=False
+):
     settings = generation_settings(config, tokenizer, stop_ids)
     stops = settings["stop_token_ids"]
     maximum = settings["max_tokens"]
@@ -309,7 +311,11 @@ def make_transformers_generator(model, tokenizer, config, torch, stop_ids=None, 
                     "runtime_failure": None
                     if end is not None or len(tokens) == maximum
                     else "unexpected_stop",
-                    **({"generated_token_ids": tokens} if grammar is not None else {}),
+                    **(
+                        {"generated_token_ids": tokens}
+                        if grammar is not None or record_tokens
+                        else {}
+                    ),
                 }
             )
         return rows, elapsed, torch.cuda.max_memory_allocated()
@@ -460,6 +466,7 @@ def make_vllm_generator(
     schema_order="name-first",
     quantized=False,
     disable_prefix_cache=False,
+    verify_fallback=False,
     stack=None,
 ):
     from vllm import LLM
@@ -502,6 +509,8 @@ def make_vllm_generator(
         "bitsandbytes" if quantized else None
     ):
         raise RuntimeError("vLLM resolved an unexpected backend or quantization")
+    if verify_fallback and resolved.decoding_config.disable_fallback is not True:
+        raise RuntimeError("vLLM resolved a grammar fallback")
     quantization = {}
     if quantized:
         from src.serving.quantized import inspect_engine

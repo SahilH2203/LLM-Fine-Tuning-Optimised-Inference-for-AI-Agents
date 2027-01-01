@@ -1,0 +1,50 @@
+protocol: phase5-quality-v1
+phase4_revision: 60cf3f23d96df4c6bfacd9e0d9904240e6b795c8
+batch_size: 4
+batch_timeout_seconds: 600
+test_count: 5141
+challenge_count: 100
+challenge_per_category: 25
+bootstrap: {seed: 42, resamples: 2000, percentiles: [2.5, 97.5]}
+stop_token_ids: [151643, 151645]
+chat_template_sha256: 2e2d2512cfe46af53dc1eed45368ecaab26ac4461c480e6b69fe571cf0ceaa75
+test_payloads:
+  selected_ids.jsonl: bb17eb3ad6c1059b9e9ead4b1d6a043fdea3b90eb265a692f26c7639464f3c85
+  selected.jsonl: 6662ef9c4e85577b1be6c90a9fc899d11f30b1a9f36f6126110a16b51187d53e
+completion_archive_sha256: 3bbe4f462034e9d0d09c3bc87f6c1c63c887454ac0dd27926ecc2ff4b0c8271f
+completion_ledger_sha256: a8144315044fda051f41497da5842a3de9b5eee835cb5e8fa98b81e6adb9f5a2
+export_sha256: 0782942395e553c82c484a43c568d842f6f87aaf3f11a26a626744b58722948d
+prompt_buckets: [256, 512, 1024, 1536]
+tool_counts: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+arms:
+  B0: {backend: vllm, representation: fp16-base, mode: greedy, enable_prefix_caching: false}
+  B1-AF: {backend: vllm, representation: fp16-base, mode: constrained, enable_prefix_caching: false}
+  L1-G: {backend: transformers, representation: fp16-adapter, mode: greedy, candidate: lora-0800}
+  L1-C: {backend: transformers, representation: fp16-adapter, mode: constrained, candidate: lora-0800}
+  Q1-G: {backend: transformers, representation: nf4-adapter, mode: greedy, candidate: qlora-0800}
+  Q1-C: {backend: transformers, representation: nf4-adapter, mode: constrained, candidate: qlora-0800}
+  W-FP-C: {backend: vllm, representation: standalone-fp16, mode: constrained, enable_prefix_caching: false}
+  W-4-C: {backend: vllm, representation: standalone-bnb-nf4, mode: constrained, enable_prefix_caching: false}
+  B0-NATIVE: {backend: transformers, representation: fp16-base, mode: greedy, role: minimum-matched-control}
+historical_B1: {schema_order: name-first, role: validation-provenance-only}
+primary_pairs:
+  - [B0, B1-AF, base-constrained-decoding]
+  - [B0-NATIVE, L1-G, native-fp16-lora-adapter-effect]
+  - [L1-G, L1-C, native-lora-constrained-decoding]
+  - [Q1-G, Q1-C, native-qlora-constrained-decoding]
+  - [L1-C, Q1-C, native-adapter-configuration]
+  - [B1-AF, W-FP-C, matched-serving-base-to-selected-export]
+  - [W-FP-C, W-4-C, in-flight-quantized-serving-path]
+exploratory_pairs:
+  - [Q1-C, W-FP-C, cross-backend-descriptive]
+  - [B0, L1-G, cross-backend-descriptive]
+time_reference_seconds_per_1000:
+  B0: 704.5
+  B1-AF: 704.5
+  B0-NATIVE: 1315.2
+  L1-G: 1315.2
+  L1-C: 1315.2
+  Q1-G: 2390.2
+  Q1-C: 2390.2
+  W-FP-C: 704.5
+  W-4-C: 2758.7

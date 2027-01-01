@@ -165,12 +165,22 @@ def score_run(directory, identity, rows):
     return scored, summary
 
 
-def run_batches(directory, identity, rows, prompts, generate, *, progress_every=None):
+def run_batches(
+    directory,
+    identity,
+    rows,
+    prompts,
+    generate,
+    *,
+    progress_every=None,
+    partition="validation",
+    after_batch=None,
+):
     ids = [row["example_id"] for row in rows]
     if (
         len(set(ids)) != len(ids)
         or len(ids) != len(prompts)
-        or any(row["split"] != "validation" for row in rows)
+        or any(row["split"] != partition for row in rows)
     ):
         raise ValueError("Generation requires unique, aligned validation inputs")
     directory.mkdir(parents=True, exist_ok=True)
@@ -209,6 +219,8 @@ def run_batches(directory, identity, rows, prompts, generate, *, progress_every=
             write_json(
                 directory / f"batch-{index:06}.json", {"payload": batch, "sha256": digest(batch)}
             )
+            if after_batch is not None:
+                after_batch(index, predictions)
             done = min(offset + size, len(rows))
             if progress_every and ((index + 1) % progress_every == 0 or done == len(rows)):
                 processed = done - first_batch * size
