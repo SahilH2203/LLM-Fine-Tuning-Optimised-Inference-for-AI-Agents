@@ -2,7 +2,9 @@
 ARG PYTHON_IMAGE=python:3.11.9-slim-bookworm
 FROM ${PYTHON_IMAGE}
 
-RUN apt-get update && apt-get install -y --no-install-recommends git libgomp1 libnuma1 \
+# Triton builds the XGrammar CUDA launcher on its first constrained request.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git libgomp1 libnuma1 gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements/serving.txt /tmp/serving.txt
 RUN --mount=type=secret,id=serving_freeze,required=true \
