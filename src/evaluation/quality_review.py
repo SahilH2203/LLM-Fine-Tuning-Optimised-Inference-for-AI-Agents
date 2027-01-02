@@ -77,12 +77,13 @@ const $ = id => document.getElementById(id);
 const byId = new Map(draft.cases.map(item => [item.case_id, item]));
 const presentation = draft.presentation.map(id => byId.get(id));
 const reviewNumbers = new Map(draft.presentation.map((id, index) => [id, index + 1]));
+const eligible = new Set(draft.presentation);
 const statuses = new Set(["PENDING", "APPROVED", "REJECTED", "FLAGGED"]);
 let decisions = new Map();
 let current = presentation[0].case_id;
 const fields = draft.fields;
-const initial = item => ({decision:"PENDING", reviewer:"", date:"", notes:"", content_sha256:item.content_sha256});
-const effective = item => decisions.get(item.case_id) || initial(item);
+const effective = item => decisions.get(item.case_id) || draft.reviews[item.case_id];
+if (draft.pending_only) $("filter").value = "PENDING";
 const validDate = value => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000-")) return false;
     const parsed = new Date(value + "T00:00:00Z");
@@ -165,7 +166,7 @@ function decide(decision) {
         return;
     }
     const item = byId.get(current);
-    decisions.set(current, {...initial(item), decision, reviewer, date, notes:$("notes").value});
+    decisions.set(current, {content_sha256:item.content_sha256, decision, reviewer, date, notes:$("notes").value});
     notify(`Review ${reviewNumbers.get(current)} marked ${decision.toLowerCase()}.`);
     show(current);
 }
@@ -185,14 +186,14 @@ function checkpoint() {
 }
 function loadCheckpoint(saved) {
     if (saved.format !== 1 || saved.draft_sha256 !== draft.sha256 || !Array.isArray(saved.decisions) ||
-        !byId.has(saved.current) || !["ALL","PENDING","FLAGGED"].includes(saved.filter) ||
+        !eligible.has(saved.current) || !["ALL","PENDING","FLAGGED"].includes(saved.filter) ||
         typeof saved.reviewer !== "string" || typeof saved.date !== "string" || (saved.date && !validDate(saved.date))) {
         throw Error("Progress file does not belong to this draft or has invalid settings.");
     }
     const loaded = new Map();
     for (const [id, row] of saved.decisions) {
         const item = byId.get(id);
-        if (!item || loaded.has(id) || !row || row.content_sha256 !== item.content_sha256 ||
+        if (!eligible.has(id) || loaded.has(id) || !row || row.content_sha256 !== item.content_sha256 ||
             !statuses.has(row.decision) || typeof row.notes !== "string" || typeof row.reviewer !== "string" ||
             typeof row.date !== "string" || (row.decision !== "PENDING" && (!row.reviewer.trim() || !validDate(row.date)))) {
             throw Error("Progress file contains an invalid or stale case decision.");
@@ -260,26 +261,40 @@ show(current);
 """
 
 
-def review_page(cases, output):
+def review_page(cases, output, *, pending_only=False):
     require(bool(cases), "Review page requires challenge cases")
     rows = [{**content(case), "content_sha256": digest(content(case))} for case in cases]
     require(len({row["case_id"] for row in rows}) == len(rows), "Duplicate case identifiers")
+    reviews = {}
     for case, row in zip(cases, rows, strict=True):
+        review = case["review"]
         require(
-            case["review"]["decision"] == "PENDING"
-            and case["review"]["content_sha256"] == row["content_sha256"],
-            "Generate the offline page from the original pending draft",
+            review["decision"] in ("PENDING", "APPROVED", "REJECTED", "FLAGGED")
+            and review["content_sha256"] == row["content_sha256"],
+            "Review decision or content hash differs from the draft",
         )
+        reviews[row["case_id"]] = {
+            **dict.fromkeys(("reviewer", "date", "notes"), ""),
+            **{field: review[field] for field in REVIEW_FIELDS if field in review},
+        }
     # Original ordering interleaves categories. A stable presentation order
     # prevents the review number itself identifying the category.
     presentation = sorted(
-        (row["case_id"] for row in rows), key=lambda case_id: digest(["phase5-review", case_id])
+        (
+            case_id
+            for case_id, review in reviews.items()
+            if not pending_only or review["decision"] == "PENDING"
+        ),
+        key=lambda case_id: digest(["phase5-review", case_id]),
     )
+    require(bool(presentation), "No cases to review")
     payload = canonical(
         {
             "cases": rows,
             "presentation": presentation,
-            "sha256": digest(rows),
+            "reviews": reviews,
+            "pending_only": pending_only,
+            "sha256": digest([rows, reviews, presentation]),
             "fields": [*MATERIAL, *REVIEW_FIELDS],
         }
     )

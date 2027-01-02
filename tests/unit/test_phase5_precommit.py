@@ -182,8 +182,29 @@ def test_local_page_escapes_payload_and_preserves_content_hash(tmp_path):
     assert "connect-src 'none'" in page and "localStorage" not in page
     review_page([row], output)
     row["query"] = "Edited text"
-    with pytest.raises(ValueError, match="pending draft"):
+    with pytest.raises(ValueError, match="content hash"):
         review_page([row], output)
+
+
+def test_pending_only_review_preserves_completed_decision(tmp_path):
+    approved = example("challenge-1", "single-call", "Find Pearls.", [CALL])
+    pending = example("challenge-2", "no-applicable-tool", "Cancel a payment.", [])
+    approved["review"] = {
+        "decision": "APPROVED",
+        "reviewer": "Synthetic Test Reviewer",
+        "date": "2027-01-01",
+        "notes": "Keep this whitespace. ",
+        "content_sha256": digest(content(approved)),
+    }
+    pending["review"] = {"decision": "PENDING", "content_sha256": digest(content(pending))}
+    page = tmp_path / "rereview.html"
+    review_page([approved, pending], page, pending_only=True)
+    body = page.read_text(encoding="utf-8").split('id="draft">', 1)[1].split("</script>", 1)[0]
+    payload = json.loads(body)
+    assert payload["pending_only"] is True
+    assert payload["presentation"] == ["challenge-2"]
+    assert [case["case_id"] for case in payload["cases"]] == ["challenge-1", "challenge-2"]
+    assert payload["reviews"]["challenge-1"] == approved["review"]
 
 
 @pytest.mark.skipif(
@@ -240,7 +261,7 @@ assert.ok(!$("case-label").textContent.includes("challenge-1"));
 $("reveal").click();
 assert.equal($("gold-label").textContent, "");
 $("reveal").click();
-$("notes").value = 'Checked quote "and a comma,".\nSecond line.';
+$("notes").value = 'Checked quote "and a comma,".\nSecond line. ';
 $("approve").click();
 assert.ok(!$("status").textContent.includes("challenge-1"));
 show("challenge-2");
@@ -268,6 +289,6 @@ process.stdout.write(csvFor());
     exported.write_bytes(result.stdout)
     imported = list(import_reviews(exported))
     assert [review["decision"] for _, review in imported] == ["APPROVED", "FLAGGED", "PENDING"]
-    assert imported[0][1]["notes"] == 'Checked quote "and a comma,".\nSecond line.'
+    assert imported[0][1]["notes"] == 'Checked quote "and a comma,".\nSecond line. '
     assert imported[0][1]["reviewer"] == "Synthetic Test Reviewer"
     assert [data for data, _ in imported] == [content(row) for row in rows]

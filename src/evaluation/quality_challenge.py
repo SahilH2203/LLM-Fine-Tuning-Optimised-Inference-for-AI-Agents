@@ -196,7 +196,7 @@ def validate_cases(cases, tokenizer, config, accessible):
     return rows, result
 
 
-def write_draft(rows, overlap_report, output):
+def write_draft(rows, overlap_report, output, *, reviews=None):
     output.mkdir(parents=True, exist_ok=True)
     cases = [
         {
@@ -211,6 +211,16 @@ def write_draft(rows, overlap_report, output):
         }
         for row in rows
     ]
+    if reviews is not None:
+        require(set(reviews) == {case["case_id"] for case in cases}, "Review IDs differ from draft")
+        for case in cases:
+            review = reviews[case["case_id"]]
+            require(
+                set(review) == set(REVIEW_FIELDS)
+                and review["content_sha256"] == case["review"]["content_sha256"],
+                f"Review hash differs for {case['case_id']}",
+            )
+            case["review"] = review
     jsonl = "".join(canonical(row) + "\n" for row in cases)
     table = io.StringIO(newline="")
     writer = csv.DictWriter(table, fieldnames=[*MATERIAL, *REVIEW_FIELDS])
@@ -247,6 +257,7 @@ def import_reviews(path):
             for key in ("tools", "target"):
                 case[key] = strict_json(case[key])
             metadata = {key: line[key].strip() for key in REVIEW_FIELDS}
+            metadata["notes"] = line["notes"]
             require(
                 metadata["decision"] in ("PENDING", "APPROVED", "REJECTED", "CORRECTED", "FLAGGED"),
                 "Invalid reviewer decision",
